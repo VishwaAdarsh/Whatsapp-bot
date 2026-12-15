@@ -67,6 +67,7 @@ class Settings(BaseSettings):
     scheduler_stale_claim_seconds: int = Field(default=120, ge=10, le=3600)
     scheduler_delivery_timeout_seconds: float = Field(default=15.0, ge=1.0, le=120.0)
     proactive_overdue_cooldown_hours: int = Field(default=12, ge=1, le=168)
+    enable_bridge_auto_reply: bool = False
 
 
 @lru_cache(maxsize=1)

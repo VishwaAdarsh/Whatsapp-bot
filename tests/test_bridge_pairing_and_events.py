@@ -263,3 +263,42 @@ def test_bridge_voice_ingest_poc_validation_and_audit(db_url: str) -> None:
             files={"file": ("empty.ogg", b"", "audio/ogg")},
         )
         assert empty_resp.status_code == 400
+
+
+
+def test_bridge_opt_in_auto_reply_queues_pending_reply(db_url: str) -> None:
+    settings = Settings(
+        app_env="test",
+        agent_api_token=TEST_API_TOKEN,
+        database_url=db_url,
+        enable_bridge_auto_reply=True,
+    )
+    app = create_app(settings_override=settings)
+    app.dependency_overrides[get_llm_provider] = lambda: RecordingStubLLMProvider(
+        [
+            LLMResult(content='{"intent":"GENERAL_QUESTION","confidence":0.9}'),
+            LLMResult(content="Hello! Main aapki kaise madad kar sakta hoon?"),
+        ]
+    )
+    with TestClient(app) as tc:
+        device_id, token = _pair_test_device(tc)
+        headers = {"X-Device-Id": device_id, "Authorization": f"Bearer {token}"}
+        r = tc.post(
+            "/api/v1/bridge/events",
+            headers=headers,
+            json={
+                "event_id": "evt-reply-1",
+                "device_id": device_id,
+                "source_application": "com.whatsapp",
+                "conversation_identifier": "Adarsh",
+                "sender_display_name": "Adarsh",
+                "message_text": "Hello",
+                "event_timestamp": datetime.now(timezone.utc).isoformat(),
+                "available_reply_actions": [{"action_key": "action_0", "title": "Reply"}],
+            },
+        )
+        assert r.status_code == 200
+        body = r.json()
+        assert body["pending_reply_id"] is not None
+        assert "madad" in body["pending_reply_text"]
+        assert body["conversation_identifier"] == "Adarsh"

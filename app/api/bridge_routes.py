@@ -22,7 +22,7 @@ from app.voice.pipeline import VoicePipelineService
 from app.voice.stt_base import SpeechToTextProvider
 from app.voice.tts_base import TextToSpeechProvider
 from app.db.bridge_repository import BridgeRepository
-from app.db.models import DeviceModel
+from app.db.models import DeviceModel, ProductivityPreferenceModel, ReplyInstructionModel
 from app.db.repository import SessionRepository
 from app.logging_config import get_logger
 from app.schemas.agent import NormalizedInput
@@ -182,6 +182,7 @@ def ingest_bridge_event(
     device: DeviceModel = Depends(require_device_auth),
     db: Session = Depends(get_db),
     orchestrator: AgentOrchestrator = Depends(get_orchestrator),
+    settings: Settings = Depends(get_app_settings),
 ) -> BridgeEventAck:
     """Ingest a normalized event from the Android bridge and forward eligible text to Phase 1 orchestrator."""
     if event.device_id != device.id:
@@ -247,6 +248,32 @@ def ingest_bridge_event(
         status="processed",
         session_id=agent_resp.session_id,
     )
+
+    pending_reply_id: str | None = None
+    pending_reply_text: str | None = None
+    pref = db.get(ProductivityPreferenceModel, "owner")
+    agent_paused = pref.agent_paused if pref else False
+
+    if (
+        settings.enable_bridge_auto_reply
+        and not agent_paused
+        and conv_id
+        and event.available_reply_actions
+        and agent_resp.reply
+    ):
+        reply_row = ReplyInstructionModel(
+            device_id=device.id,
+            session_id=agent_resp.session_id,
+            conversation_identifier=conv_id,
+            reply_text=agent_resp.reply[:1000],
+            status="pending",
+        )
+        db.add(reply_row)
+        db.commit()
+        db.refresh(reply_row)
+        pending_reply_id = reply_row.id
+        pending_reply_text = reply_row.reply_text
+
     logger.info(
         "Bridge event processed",
         extra={"extra_fields": {"device_id": device.id, "session_id": agent_resp.session_id}},
@@ -256,6 +283,9 @@ def ingest_bridge_event(
         status="processed",
         session_id=agent_resp.session_id,
         agent_reply_preview=agent_resp.reply[:200],
+        pending_reply_id=pending_reply_id,
+        pending_reply_text=pending_reply_text,
+        conversation_identifier=conv_id,
     )
 
 

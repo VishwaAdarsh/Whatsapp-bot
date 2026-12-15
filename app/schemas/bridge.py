@@ -73,6 +73,9 @@ class BridgeEventAck(BaseModel):
     status: str  # "processed" | "duplicate" | "ignored_paused" | "ignored_non_text"
     session_id: str | None = None
     agent_reply_preview: str | None = None
+    pending_reply_id: str | None = None
+    pending_reply_text: str | None = None
+    conversation_identifier: str | None = None
 
 
 class PendingReplyInstructionOut(BaseModel):
