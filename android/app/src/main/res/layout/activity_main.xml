@@ -1,0 +1,101 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:padding="20dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="WhatsApp Companion Bridge"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/txtPrivacyNotice"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Internal bridge only. Collects active WhatsApp notification text and sender metadata when enabled and unpaused. Never accesses WhatsApp's private database or logs message contents."
+            android:textSize="13sp" />
+
+        <TextView
+            android:id="@+id/txtListenerStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="Notification Access: Checking..."
+            android:textStyle="bold" />
+
+        <Button
+            android:id="@+id/btnOpenNotificationSettings"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Open Notification Access Settings" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:text="Device Pairing (HTTPS Only)"
+            android:textStyle="bold" />
+
+        <EditText
+            android:id="@+id/edtBackendUrl"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="https://your-backend.example.com"
+            android:inputType="textUri" />
+
+        <EditText
+            android:id="@+id/edtPairingCode"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="One-time pairing code"
+            android:inputType="textCapCharacters" />
+
+        <Button
+            android:id="@+id/btnPairDevice"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Pair Device" />
+
+        <TextView
+            android:id="@+id/txtPairingStatus"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Device: Not paired" />
+
+        <Button
+            android:id="@+id/btnVerifyConnection"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Verify Backend Connection" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/switchPauseBridge"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="Pause Event Forwarding" />
+
+        <TextView
+            android:id="@+id/txtDiagnostics"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="Diagnostics: Ready"
+            android:textSize="12sp" />
+    </LinearLayout>
+</ScrollView>

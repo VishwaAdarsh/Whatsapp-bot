@@ -1,0 +1,296 @@
+"""Phase 2 API routes for secure device pairing, bridge events, and reply outcomes."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy.orm import Session
+
+from app.agent.orchestrator import AgentOrchestrator
+from app.api.deps import get_db, get_orchestrator, require_api_token, require_device_auth
+from app.db.bridge_repository import BridgeRepository
+from app.db.models import DeviceModel
+from app.db.repository import SessionRepository
+from app.logging_config import get_logger
+from app.schemas.agent import NormalizedInput
+from app.schemas.bridge import (
+    BridgeEventAck,
+    CreatePairingCodeRequest,
+    CreatePairingCodeResponse,
+    DevicePairRequest,
+    DevicePairResponse,
+    DeviceStatusResponse,
+    NormalizedBridgeEvent,
+    PauseToggleRequest,
+    PendingReplyInstructionOut,
+    ReplyOutcomeRequest,
+)
+
+logger = get_logger(__name__)
+
+bridge_router = APIRouter()
+
+
+@bridge_router.post(
+    "/api/v1/devices/pairing-codes",
+    response_model=CreatePairingCodeResponse,
+    dependencies=[Depends(require_api_token)],
+    tags=["devices"],
+)
+def create_pairing_code(
+    payload: CreatePairingCodeRequest,
+    db: Session = Depends(get_db),
+) -> CreatePairingCodeResponse:
+    """Admin-only endpoint to issue a short-lived, single-use pairing code."""
+    repo = BridgeRepository(db)
+    raw_code, record = repo.create_pairing_code(
+        device_name=payload.device_name,
+        ttl_minutes=payload.ttl_minutes,
+    )
+    SessionRepository(db).record_audit(
+        event_type="pairing_code_created",
+        status="success",
+        actor="admin",
+        detail_json={"device_name": payload.device_name, "pairing_id": record.id},
+    )
+    return CreatePairingCodeResponse(
+        pairing_code=raw_code,
+        device_name=record.device_name,
+        expires_at=record.expires_at,
+    )
+
+
+@bridge_router.post(
+    "/api/v1/devices/{device_id}/revoke",
+    response_model=DeviceStatusResponse,
+    dependencies=[Depends(require_api_token)],
+    tags=["devices"],
+)
+def revoke_device(device_id: str, db: Session = Depends(get_db)) -> DeviceStatusResponse:
+    """Admin-only endpoint to revoke an enrolled Android device's credentials."""
+    repo = BridgeRepository(db)
+    device = repo.revoke_device(device_id)
+    if device is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Device not found.")
+    SessionRepository(db).record_audit(
+        event_type="device_revoked",
+        status="success",
+        actor="admin",
+        detail_json={"device_id": device.id},
+    )
+    return DeviceStatusResponse(
+        device_id=device.id,
+        device_name=device.device_name,
+        is_active=device.is_active,
+        is_paused=device.is_paused,
+        last_seen_at=device.last_seen_at,
+    )
+
+
+@bridge_router.post("/api/v1/bridge/pair", response_model=DevicePairResponse, tags=["bridge"])
+def pair_device(payload: DevicePairRequest, db: Session = Depends(get_db)) -> DevicePairResponse:
+    """Exchange a single-use pairing code for device-specific credentials."""
+    repo = BridgeRepository(db)
+    result = repo.consume_pairing_code(
+        raw_code=payload.pairing_code,
+        device_name=payload.device_name,
+        platform=payload.platform,
+        os_version=payload.os_version,
+        app_version=payload.app_version,
+    )
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid, expired, or already used pairing code.",
+        )
+    device, raw_token = result
+    SessionRepository(db).record_audit(
+        event_type="device_paired",
+        status="success",
+        actor="bridge",
+        detail_json={"device_id": device.id, "os_version": device.os_version},
+    )
+    return DevicePairResponse(
+        device_id=device.id,
+        device_token=raw_token,
+        device_name=device.device_name,
+    )
+
+
+@bridge_router.get("/api/v1/bridge/status", response_model=DeviceStatusResponse, tags=["bridge"])
+def get_bridge_status(device: DeviceModel = Depends(require_device_auth)) -> DeviceStatusResponse:
+    """Verify device authentication and return current bridge status."""
+    return DeviceStatusResponse(
+        device_id=device.id,
+        device_name=device.device_name,
+        is_active=device.is_active,
+        is_paused=device.is_paused,
+        last_seen_at=device.last_seen_at,
+    )
+
+
+@bridge_router.post("/api/v1/bridge/pause", response_model=DeviceStatusResponse, tags=["bridge"])
+def set_bridge_pause(
+    payload: PauseToggleRequest,
+    device: DeviceModel = Depends(require_device_auth),
+    db: Session = Depends(get_db),
+) -> DeviceStatusResponse:
+    """Pause or resume event forwarding for this device."""
+    updated = BridgeRepository(db).set_device_paused(device, payload.paused)
+    return DeviceStatusResponse(
+        device_id=updated.id,
+        device_name=updated.device_name,
+        is_active=updated.is_active,
+        is_paused=updated.is_paused,
+        last_seen_at=updated.last_seen_at,
+    )
+
+
+@bridge_router.post("/api/v1/bridge/token/rotate", tags=["bridge"])
+def rotate_bridge_token(
+    device: DeviceModel = Depends(require_device_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Rotate the authenticated device's bearer token."""
+    new_token = BridgeRepository(db).rotate_device_token(device)
+    SessionRepository(db).record_audit(
+        event_type="device_token_rotated",
+        status="success",
+        actor="bridge",
+        detail_json={"device_id": device.id},
+    )
+    return {"device_id": device.id, "device_token": new_token}
+
+
+@bridge_router.post("/api/v1/bridge/events", response_model=BridgeEventAck, tags=["bridge"])
+def ingest_bridge_event(
+    event: NormalizedBridgeEvent,
+    device: DeviceModel = Depends(require_device_auth),
+    db: Session = Depends(get_db),
+    orchestrator: AgentOrchestrator = Depends(get_orchestrator),
+) -> BridgeEventAck:
+    """Ingest a normalized event from the Android bridge and forward eligible text to Phase 1 orchestrator."""
+    if event.device_id != device.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Event device_id does not match authenticated device.",
+        )
+
+    bridge_repo = BridgeRepository(db)
+    idem_key = f"{device.id}:{event.event_id}"
+    existing = bridge_repo.get_processed_event(idem_key)
+    if existing is not None:
+        return BridgeEventAck(
+            event_id=event.event_id,
+            status="duplicate",
+            session_id=existing.session_id,
+        )
+
+    if device.is_paused:
+        bridge_repo.record_processed_event(
+            idempotency_key=idem_key,
+            device_id=device.id,
+            event_type=event.event_type,
+            status="ignored_paused",
+        )
+        return BridgeEventAck(event_id=event.event_id, status="ignored_paused")
+
+    text = (event.message_text or "").strip()
+    if event.is_redacted or not text:
+        bridge_repo.record_processed_event(
+            idempotency_key=idem_key,
+            device_id=device.id,
+            event_type=event.event_type,
+            status="ignored_non_text",
+        )
+        return BridgeEventAck(event_id=event.event_id, status="ignored_non_text")
+
+    channel = "whatsapp_android"
+    conv_id = event.conversation_identifier or event.sender_display_name
+    existing_session = (
+        bridge_repo.find_latest_session_for_conversation(channel, conv_id) if conv_id else None
+    )
+
+    normalized = NormalizedInput(
+        session_id=existing_session.id if existing_session else None,
+        channel=channel,
+        external_user_id=conv_id,
+        message=text,
+        metadata={
+            "source_application": event.source_application,
+            "sender_display_name": event.sender_display_name,
+            "is_group": event.is_group,
+            "event_type": event.event_type,
+            "reply_actions_available": len(event.available_reply_actions) > 0,
+        },
+    )
+    agent_resp = orchestrator.handle_turn(normalized)
+
+    bridge_repo.record_processed_event(
+        idempotency_key=idem_key,
+        device_id=device.id,
+        event_type=event.event_type,
+        status="processed",
+        session_id=agent_resp.session_id,
+    )
+    logger.info(
+        "Bridge event processed",
+        extra={"extra_fields": {"device_id": device.id, "session_id": agent_resp.session_id}},
+    )
+    return BridgeEventAck(
+        event_id=event.event_id,
+        status="processed",
+        session_id=agent_resp.session_id,
+        agent_reply_preview=agent_resp.reply[:200],
+    )
+
+
+@bridge_router.get(
+    "/api/v1/bridge/replies/pending",
+    response_model=list[PendingReplyInstructionOut],
+    tags=["bridge"],
+)
+def get_pending_replies(
+    device: DeviceModel = Depends(require_device_auth),
+    db: Session = Depends(get_db),
+) -> list[PendingReplyInstructionOut]:
+    """Return pending authorized reply instructions for this Android device."""
+    rows = BridgeRepository(db).list_pending_replies(device_id=device.id)
+    return [
+        PendingReplyInstructionOut(
+            reply_id=r.id,
+            conversation_identifier=r.conversation_identifier,
+            reply_text=r.reply_text,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+@bridge_router.post("/api/v1/bridge/replies/{reply_id}/outcome", tags=["bridge"])
+def report_reply_outcome(
+    reply_id: str,
+    payload: ReplyOutcomeRequest,
+    device: DeviceModel = Depends(require_device_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Record honest Android RemoteInput execution outcome (accepted / failed / expired)."""
+    updated = BridgeRepository(db).update_reply_outcome(
+        reply_id=reply_id,
+        device_id=device.id,
+        status=payload.status,
+        failure_reason=payload.failure_reason,
+    )
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reply instruction not found.")
+    SessionRepository(db).record_audit(
+        event_type="bridge_reply_outcome",
+        status=payload.status,
+        session_id=updated.session_id,
+        actor="bridge",
+        detail_json={
+            "reply_id": reply_id,
+            "device_id": device.id,
+            "failure_reason": payload.failure_reason,
+        },
+    )
+    return {"reply_id": reply_id, "status": updated.status}
