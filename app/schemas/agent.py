@@ -6,11 +6,14 @@ from datetime import datetime
 from typing import Any
 from pydantic import BaseModel, Field
 
+from app.schemas.intelligence import ContactResolutionResult, IntentClassificationResult
+
 
 class NormalizedInput(BaseModel):
     """Channel-independent input passed to the AgentOrchestrator."""
 
     session_id: str | None = Field(default=None, max_length=36)
+    user_id: str = Field(default="owner", min_length=1, max_length=64)
     channel: str = Field(default="internal", min_length=1, max_length=64)
     external_user_id: str | None = Field(default=None, max_length=128)
     message: str = Field(..., min_length=1, max_length=8000)
@@ -35,6 +38,10 @@ class AgentResponse(BaseModel):
     model: str
     provider: str
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
+    classification: IntentClassificationResult | None = None
+    contact_resolution: ContactResolutionResult | None = None
+    retrieved_memory_count: int = 0
+    proactive_suggestion: str | None = None
 
 
 class SessionOut(BaseModel):

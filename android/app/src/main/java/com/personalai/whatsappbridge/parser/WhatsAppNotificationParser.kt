@@ -37,6 +37,7 @@ object WhatsAppNotificationParser {
 
         val rawText = snapshot.latestMessageText ?: snapshot.text
         val trimmedText = rawText?.trim()
+        val isVoicePlaceholder = !trimmedText.isNullOrEmpty() && isVoiceNotificationPlaceholder(trimmedText)
         val isRedacted = trimmedText.isNullOrEmpty() || isGenericRedactedPlaceholder(trimmedText)
 
         val sender = snapshot.latestSenderName?.trim()?.takeIf { it.isNotEmpty() }
@@ -48,6 +49,7 @@ object WhatsAppNotificationParser {
         if (sender == null) metadata["missing_sender"] = "true"
         if (conversationId == null) metadata["missing_conversation"] = "true"
         if (isRedacted) metadata["redacted_or_empty"] = "true"
+        if (isVoicePlaceholder) metadata["voice_note_detected"] = "true"
 
         val stableEventId = computeStableEventId(
             packageName = snapshot.packageName,
@@ -139,6 +141,11 @@ object WhatsAppNotificationParser {
         return lower == "new message" ||
             lower == "contents hidden" ||
             lower.matches(Regex("^\\d+ new messages?$"))
+    }
+
+    internal fun isVoiceNotificationPlaceholder(text: String): Boolean {
+        val lower = text.lowercase()
+        return lower.contains("voice message") || lower.contains("audio (")
     }
 
     internal fun computeStableEventId(

@@ -20,6 +20,22 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.VoiceShareActivity"
+            android:exported="true"
+            android:label="Send Voice Note to AI Bridge">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="audio/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/ogg" />
+            </intent-filter>
+        </activity>
+
         <service
             android:name=".service.WhatsAppNotificationListenerService"
             android:exported="true"

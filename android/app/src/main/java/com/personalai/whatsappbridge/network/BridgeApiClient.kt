@@ -4,6 +4,7 @@ import com.personalai.whatsappbridge.config.BridgeConfig
 import com.personalai.whatsappbridge.model.DeviceCredentials
 import com.personalai.whatsappbridge.model.NormalizedBridgeEvent
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -86,6 +87,23 @@ class BridgeApiClient {
     fun sendEvent(creds: DeviceCredentials, eventJson: String): ApiResult<JSONObject> {
         val req = authenticatedRequest(creds, "/api/v1/bridge/events")
             .post(eventJson.toRequestBody(jsonMediaType))
+            .build()
+        return executeJson(req)
+    }
+
+    fun uploadVoiceNote(
+        creds: DeviceCredentials,
+        filename: String,
+        mimeType: String,
+        audioBytes: ByteArray
+    ): ApiResult<JSONObject> {
+        val fileBody = audioBytes.toRequestBody(mimeType.toMediaType())
+        val multipart = MultipartBody.Builder()
+            .setType(MultipartBody.FORM)
+            .addFormDataPart("file", filename, fileBody)
+            .build()
+        val req = authenticatedRequest(creds, "/api/v1/bridge/voice")
+            .post(multipart)
             .build()
         return executeJson(req)
     }

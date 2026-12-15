@@ -120,6 +120,26 @@ class WhatsAppNotificationParserTest {
     }
 
     @Test
+    fun `detects voice note placeholder without inventing audio content`() {
+        val snapshot = RawNotificationSnapshot(
+            packageName = "com.whatsapp",
+            notificationKey = "0|com.whatsapp|voice1",
+            postTimeMs = 1700000000000L,
+            isGroupSummary = false,
+            title = "Rahul",
+            text = "Voice message (0:15)",
+            conversationTitle = "Rahul",
+            isGroupConversation = false,
+            latestSenderName = "Rahul",
+            latestMessageText = "Voice message (0:15)",
+            replyActions = emptyList()
+        )
+        val event = WhatsAppNotificationParser.parseSnapshot(snapshot, "dev-1")
+        assertNotNull(event)
+        assertEquals("true", event!!.metadata["voice_note_detected"])
+    }
+
+    @Test
     fun `validates https-only backend urls`() {
         assertTrue(BridgeConfig.isValidHttpsUrl("https://agent.example.com"))
         assertFalse(BridgeConfig.isValidHttpsUrl("http://agent.example.com"))

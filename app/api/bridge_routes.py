@@ -2,11 +2,25 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.agent.orchestrator import AgentOrchestrator
-from app.api.deps import get_db, get_orchestrator, require_api_token, require_device_auth
+from app.api.deps import (
+    get_app_settings,
+    get_db,
+    get_orchestrator,
+    get_stt_provider,
+    get_temp_audio_store,
+    get_tts_provider,
+    require_api_token,
+    require_device_auth,
+)
+from app.config import Settings
+from app.voice.audio_storage import TempAudioStore
+from app.voice.pipeline import VoicePipelineService
+from app.voice.stt_base import SpeechToTextProvider
+from app.voice.tts_base import TextToSpeechProvider
 from app.db.bridge_repository import BridgeRepository
 from app.db.models import DeviceModel
 from app.db.repository import SessionRepository
@@ -23,6 +37,7 @@ from app.schemas.bridge import (
     PauseToggleRequest,
     PendingReplyInstructionOut,
     ReplyOutcomeRequest,
+    VoiceIngestAck,
 )
 
 logger = get_logger(__name__)
@@ -294,3 +309,64 @@ def report_reply_outcome(
         },
     )
     return {"reply_id": reply_id, "status": updated.status}
+
+
+@bridge_router.post("/api/v1/bridge/voice", response_model=VoiceIngestAck, tags=["bridge"])
+async def ingest_voice_note(
+    file: UploadFile = File(...),
+    idempotency_key: str | None = Form(default=None),
+    conversation_identifier: str | None = Form(default=None),
+    sender_display_name: str | None = Form(default=None),
+    is_external_sender: bool = Form(default=True),
+    generate_tts: bool = Form(default=False),
+    language_hint: str | None = Form(default=None),
+    device: DeviceModel = Depends(require_device_auth),
+    db: Session = Depends(get_db),
+    orchestrator: AgentOrchestrator = Depends(get_orchestrator),
+    stt_provider: SpeechToTextProvider = Depends(get_stt_provider),
+    tts_provider: TextToSpeechProvider | None = Depends(get_tts_provider),
+    temp_store: TempAudioStore = Depends(get_temp_audio_store),
+    settings: Settings = Depends(get_app_settings),
+) -> VoiceIngestAck:
+    """Ingest a user-shared WhatsApp voice note, transcribe via STT, and run Phase 3 intelligence."""
+    raw_bytes = await file.read(settings.max_voice_file_bytes + 1)
+    pipeline = VoicePipelineService(
+        db=db,
+        orchestrator=orchestrator,
+        stt_provider=stt_provider,
+        temp_store=temp_store,
+        tts_provider=tts_provider,
+        max_file_bytes=settings.max_voice_file_bytes,
+        max_duration_seconds=settings.max_voice_duration_seconds,
+    )
+    res = pipeline.process_voice_note(
+        device_id=device.id,
+        user_id="owner",
+        filename=file.filename or "voice_note.ogg",
+        content_type=file.content_type,
+        raw_bytes=raw_bytes,
+        idempotency_key=idempotency_key,
+        conversation_identifier=conversation_identifier,
+        sender_display_name=sender_display_name,
+        is_external_sender=is_external_sender,
+        generate_tts=generate_tts,
+        language_hint=language_hint,
+    )
+    return VoiceIngestAck(
+        ingest_id=res.job_id,
+        device_id=device.id,
+        filename=file.filename or "voice_note.ogg",
+        content_type=(file.content_type or "audio/ogg").split(";")[0].strip().lower(),
+        size_bytes=len(raw_bytes),
+        status=res.status,
+        transcript=res.transcript,
+        detected_language=res.detected_language,
+        transcript_confidence=res.transcript_confidence,
+        is_uncertain=res.is_uncertain,
+        session_id=res.session_id,
+        agent_reply=res.agent_reply,
+        proactive_suggestion=res.proactive_suggestion,
+        tts_generated=res.tts_generated,
+        tts_content_type=res.tts_content_type,
+        audio_delivery_supported=res.audio_delivery_supported,
+    )

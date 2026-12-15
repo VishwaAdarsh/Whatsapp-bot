@@ -10,12 +10,16 @@ from fastapi.responses import JSONResponse
 
 from app.agent.orchestrator import SessionAccessError, SessionNotFoundError
 from app.api.bridge_routes import bridge_router
+from app.api.productivity_routes import productivity_router
 from app.api.routes import router
 from app.config import Settings, get_settings
 from app.db.session import create_db_engine, create_session_factory
 from app.llm.base import LLMProviderError
 from app.logging_config import configure_logging, get_logger
 from app.tools.datetime_tool import build_default_tool_registry
+from app.voice.audio_storage import AudioValidationError
+from app.voice.stt_base import STTProviderError
+from app.voice.tts_base import TTSProviderError
 
 logger = get_logger(__name__)
 
@@ -60,6 +64,19 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
             content={"detail": str(exc)},
         )
 
+    @app.exception_handler(AudioValidationError)
+    async def audio_validation_handler(_request: Request, exc: AudioValidationError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status_code, content={"detail": str(exc)})
+
+    @app.exception_handler(STTProviderError)
+    async def stt_error_handler(_request: Request, exc: STTProviderError) -> JSONResponse:
+        code = status.HTTP_504_GATEWAY_TIMEOUT if exc.is_timeout else status.HTTP_502_BAD_GATEWAY
+        return JSONResponse(status_code=code, content={"detail": str(exc)})
+
+    @app.exception_handler(TTSProviderError)
+    async def tts_error_handler(_request: Request, exc: TTSProviderError) -> JSONResponse:
+        return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content={"detail": str(exc)})
+
     @app.exception_handler(LLMProviderError)
     async def llm_error_handler(_request: Request, exc: LLMProviderError) -> JSONResponse:
         logger.error("LLM provider error", extra={"extra_fields": {"detail": str(exc)}})
@@ -87,6 +104,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
 
     app.include_router(router)
     app.include_router(bridge_router)
+    app.include_router(productivity_router)
     return app
 
 

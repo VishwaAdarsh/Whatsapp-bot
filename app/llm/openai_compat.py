@@ -43,6 +43,7 @@ class OpenAICompatibleProvider(LLMProvider):
         self,
         messages: list[LLMMessage],
         tools: list[ToolDefinition] | None = None,
+        json_mode: bool = False,
     ) -> LLMResult:
         api_messages = [self._to_api_message(m) for m in messages]
         api_tools = [self._to_api_tool(t) for t in tools] if tools else None
@@ -51,6 +52,8 @@ class OpenAICompatibleProvider(LLMProvider):
             "model": self.model_name,
             "messages": api_messages,
         }
+        if json_mode and not api_tools:
+            kwargs["response_format"] = {"type": "json_object"}
         if api_tools:
             kwargs["tools"] = api_tools
             kwargs["tool_choice"] = "auto"
@@ -122,6 +125,18 @@ def build_llm_provider(settings: Settings) -> LLMProvider:
             api_key=settings.llm_api_key.get_secret_value(),
             model=settings.llm_model,
             base_url=settings.llm_base_url,
+            timeout_seconds=settings.llm_timeout_seconds,
+        )
+    if provider == "sarvam":
+        from app.llm.sarvam_provider import SarvamAIProvider
+
+        api_key = (
+            settings.sarvam_api_key.get_secret_value()
+            or settings.llm_api_key.get_secret_value()
+        )
+        return SarvamAIProvider(
+            api_key=api_key,
+            model=settings.llm_model,
             timeout_seconds=settings.llm_timeout_seconds,
         )
     raise LLMProviderError(f"Unsupported LLM_PROVIDER: {settings.llm_provider}")

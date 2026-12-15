@@ -78,7 +78,9 @@ def test_missing_llm_key_raises_clean_502_without_leaking_secrets(db_url: str) -
         app_env="test",
         agent_api_token=TEST_API_TOKEN,
         database_url=db_url,
+        llm_provider="openai_compatible",
         llm_api_key="",
+        sarvam_api_key="",
     )
     app = create_app(settings_override=settings)
     with TestClient(app) as tc:
@@ -153,12 +155,21 @@ def test_json_formatter_redacts_secrets() -> None:
     assert "[REDACTED]" in formatted
 
 
+def _has_live_llm_credentials() -> bool:
+    s = Settings()
+    if s.llm_provider.strip().lower() == "sarvam":
+        return bool(s.sarvam_api_key.get_secret_value().strip() or s.llm_api_key.get_secret_value().strip())
+    return bool(s.llm_api_key.get_secret_value().strip())
+
+
 @pytest.mark.skipif(
-    not os.getenv("LLM_API_KEY"),
-    reason="Live LLM integration test requires LLM_API_KEY in environment.",
+    not _has_live_llm_credentials(),
+    reason="Live LLM integration test requires SARVAM_API_KEY or LLM_API_KEY in .env/environment.",
 )
 def test_live_llm_provider_integration(db_url: str) -> None:
-    """Runs only when real LLM_API_KEY is supplied in the environment."""
+    """Runs against the configured real LLM provider (Sarvam AI or OpenAI-compatible)."""
+    from app.intelligence.classifier import IntentClassifier
+
     settings = Settings(database_url=db_url, agent_api_token=TEST_API_TOKEN)
     provider = build_llm_provider(settings)
     engine = create_db_engine(db_url)
@@ -168,12 +179,17 @@ def test_live_llm_provider_integration(db_url: str) -> None:
             repository=SessionRepository(db),
             llm_provider=provider,
             tool_registry=build_default_tool_registry(),
+            classifier=IntentClassifier(provider, default_timezone=settings.default_timezone),
         )
         response = orchestrator.handle_turn(
-            NormalizedInput(channel="live_test", message="What is the current time in UTC?")
+            NormalizedInput(
+                channel="live_test",
+                message="Abhi India mein kya time ho raha hai? Use your datetime tool to check.",
+            )
         )
         assert response.reply
-        assert response.provider == "openai_compatible"
+        assert response.provider == settings.llm_provider
+        assert response.classification is not None
     finally:
         db.close()
         engine.dispose()

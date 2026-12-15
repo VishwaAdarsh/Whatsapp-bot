@@ -865,3 +865,92 @@ established.
   - `WhatsAppNotificationListenerService`, `WhatsAppNotificationParser` (MessagingStyle, group vs 1:1, redacted detection, stable SHA-256 `eventId`, zero message-text logging), `DeviceCredentialStore` (Android Keystore AES-GCM), `BridgeApiClient` (HTTPS-only OkHttp), `EventDeliveryWorker` (`WorkManager` exponential backoff), `RemoteInputReplyExecutor`, and minimal `MainActivity`.
 - **Pending Physical-Device Verification (Samsung Galaxy A16):**
   - Device was not connected over ADB; exact Android OS version (`ro.build.version.release` / `sdk`) and all 15 physical-device tests (notification capture, `RemoteInput` reply execution, expired `PendingIntent` handling, battery/background behavior, and network recovery) must be executed on the physical phone.
+
+
+------------------------------------------------------------------------
+
+# 19. Phase 3 Implementation Status (Agent Intelligence & Persistent Memory)
+
+- **Status:** Complete and verified (`30 passed in 10.46s`, 0 failed, 0 skipped in `pytest`), including live `sarvam-105b` integration tests for tool calling, English/Hinglish intent classification, and proactive commitment detection.
+- **Database & Migration (`0003_phase3_intelligence_and_memory`):**
+  - Added `contacts` table (user-isolated, authorized contact records with aliases and optional E.164 phone).
+  - Added `memories` table (user-isolated, unique `(user_id, category, content_hash)` deduplication, provenance `user_stated` vs `model_inferred`, confidence, retention/expiration, `last_accessed_at`, soft-delete `is_active`).
+  - Added `unresolved_question` and `active_topic` to `sessions` for short-term working memory.
+- **Intelligence Modules (`app/intelligence/` & `app/llm/`):**
+  - `SarvamAIProvider` (`app/llm/sarvam_provider.py`) integrated into `LLMProvider` with `json_mode=True` (`response_format={"type": "json_object"}`) and tool calling.
+  - `IntentClassifier`: LLM-backed structured classification across all 12 required intents with Pydantic validation, confidence threshold (`0.65`) fallback, and English/Hindi/Hinglish support.
+  - `time_normalizer`: Deterministic `ZoneInfo`-aware normalization (*tomorrow, kal, next Monday, this evening, aaj shaam, in two hours*) while flagging coarse timeframes (*next week*) as ambiguous without inventing dates.
+  - `ContactResolver`: Safe resolution (`resolved`, `ambiguous`, `unresolved`) against authorized `contacts`; never invents identities or phone numbers.
+  - `MemoryService`: Sensitive-secret filter (blocks OTPs/passwords/keys/card numbers), provenance & confidence guards, deduplication, correction/deletion, and bounded PostgreSQL-compatible relevance retrieval.
+- **Orchestrator & Security (`app/agent/orchestrator.py`, `app/api/routes.py`):**
+  - Integrated the 9-step modular pipeline into `AgentOrchestrator`, persisting and clearing `unresolved_question` / `active_topic` working memory across turns, treating incoming `whatsapp_android` messages as untrusted external content, and surfacing proactive commitment/follow-up suggestions without executing Phase 4/5 actions.
+  - Added authenticated `/api/v1/contacts` and `/api/v1/memories` (`POST`, `GET`, `PATCH`, `DELETE`) endpoints.
+- **Remaining External Checks (From Phases 1–2):**
+  - Managed PostgreSQL / Databricks Lakebase migration & query execution (`DATABASE_URL` not yet pointed to external Postgres).
+  - Physical Samsung Galaxy A16 ADB verification (from Phase 2).
+
+
+------------------------------------------------------------------------
+
+# 20. Phase 4.1 Voice Ingestion Feasibility Findings
+
+- **Automatic Notification Extraction (`NotificationListenerService`):** **Not feasible.** WhatsApp notifications only expose placeholder text (e.g., `"Voice message (0:15)"`) and do not attach `.opus`/`.ogg` audio bytes or grant `FLAG_GRANT_READ_URI_PERMISSION` to WhatsApp's private `FileProvider`. Reading WhatsApp's private storage is prohibited by project policy and blocked by Android 11+ Scoped Storage.
+- **User-Authorized Share Sheet (`Intent.ACTION_SEND`):** **Feasible and implemented as a minimal PoC.** Long-pressing a WhatsApp voice note -> Share -> *Send Voice Note to AI Bridge* grants temporary `FLAG_GRANT_READ_URI_PERMISSION` to `VoiceShareActivity`, allowing `ContentResolver.openInputStream(uri)` to stream audio bytes over HTTPS to `POST /api/v1/bridge/voice` (`require_device_auth`, MIME + 16 MB size validation, audit-logged) without requesting `READ_MEDIA_AUDIO`.
+- **Architecture Impact:** Additive only (`VoiceShareActivity`, `BridgeApiClient.uploadVoiceNote`, `WhatsAppNotificationParser` voice-placeholder flag, and `POST /api/v1/bridge/voice`). No Phase 1–3 contracts broken; STT/TTS deferred to Phase 4.2 pending user approval and physical Samsung Galaxy A16 Share Sheet verification.
+
+
+------------------------------------------------------------------------
+
+# 21. Phase 4 Implementation Status (Complete Voice Intelligence)
+
+- **Status:** Backend voice intelligence (audio validation, temporary storage, Sarvam STT, Sarvam TTS, Phase 3 intelligence integration, and Android Share Sheet PoC) implemented and verified (`38 passed in 24.89s` in `pytest`, including live Sarvam Bulbul TTS -> Saaras STT -> Sarvam-105B E2E; Android `testDebugUnitTest assembleDebug` `BUILD SUCCESSFUL`). **Physical Samsung Galaxy A16 Share Sheet verification remains pending** (no device attached over ADB).
+- **Architecture & Processing Flow:**
+  - User-shared WhatsApp voice note (`Intent.ACTION_SEND` in `VoiceShareActivity`) -> HTTPS `POST /api/v1/bridge/voice` (`require_device_auth`) -> `validate_audio_payload` (MIME, 16 MB size, magic-byte container check, WAV duration) -> `VoiceJobModel` idempotency -> `TempAudioStore` (deterministic cleanup in `finally:`) -> `SarvamSTTProvider` (`saaras:v3`, `codemix` mode, Hindi/English/Hinglish/Marathi, retry on timeout/network errors) -> Phase 3 `AgentOrchestrator` (`untrusted_external` flag for external senders) -> optional `SarvamTTSProvider` (`bulbul:v3`, non-fatal fallback retaining text response; `audio_delivery_supported=False`).
+- **Database & Migration (`0004_phase4_voice_jobs`):**
+  - Added `voice_jobs` table tracking ingestion metadata, STT status, transcript, detected language, confidence, uncertainty, and TTS flag without storing raw audio bytes.
+- **Security & Privacy:**
+  - Magic-byte header validation rejects corrupted/spoofed audio; raw audio is never retained indefinitely (`TempAudioStore` deletes immediately after STT and purges expired files).
+  - External voice-note transcripts are treated as untrusted input and blocked from writing owner long-term memory or executing autonomous actions; sensitive spoken content (OTPs/passwords) is filtered.
+- **Known Limitations & Remaining Work:**
+  - Automatic silent extraction of WhatsApp voice notes via `NotificationListenerService` is **unsupported** by Android/WhatsApp; `ACTION_SEND` Share Sheet is the supported user-authorized route.
+  - Automated WhatsApp audio reply delivery is **unsupported** via `RemoteInput`; text responses are always returned.
+  - Physical Samsung Galaxy A16 Share Sheet testing and managed PostgreSQL/Lakebase verification remain pending.
+
+
+------------------------------------------------------------------------
+
+# 22. Phase 5 Implementation Status (Productivity & Personal Task Management)
+
+- **Status:** Core productivity, recurrence, persistent scheduler, standalone worker, and NL integration implemented and verified (`45 passed in 29.29s` in `pytest`, 0 failed, 0 skipped). **Live WhatsApp outbound reminder delivery remains unsupported** by personal WhatsApp Android `NotificationListenerService`/`RemoteInput`, and managed PostgreSQL/physical Samsung Galaxy A16 testing remain pending.
+- **Database & Migration (`0005_phase5_productivity_scheduler`):**
+  - Added `tasks`, `reminders`, `scheduled_jobs`, `reminder_delivery_attempts`, and `productivity_preferences` with user-level isolation, unique `idempotency_key` constraints, and composite indexes (`ix_scheduled_jobs_status_run_at`, `ix_tasks_user_status_due`, `ix_reminders_user_status_sched`).
+- **Task & Reminder Architecture (`app/productivity/`):**
+  - `TaskService`: Full CRUD, search, status/priority/date/category filters, `today`/`upcoming`/`overdue` queries with `proactive_overdue_cooldown_hours`, idempotent creation, and sensitive-secret filtering.
+  - `ReminderService`: One-time, relative, and recurring reminders (`DAILY`, `WEEKDAYS`, `WEEKLY:<DAY>`, `MONTHLY:<1-31>`).
+  - `recurrence.py` & `time_normalizer.py`: `ZoneInfo`-aware DST-preserving next-occurrence calculation and non-existent monthly date clamping (e.g., 31st -> Feb 28/29).
+- **Persistent Scheduler & Standalone Worker (`app/productivity/scheduler.py`, `app/worker.py`):**
+  - Database-backed job queue (`scheduled_jobs`) independent of FastAPI lifecycle (`python -m app.worker` with `SIGINT`/`SIGTERM` graceful shutdown).
+  - Atomic job claiming (`FOR UPDATE SKIP LOCKED` on PostgreSQL; atomic `UPDATE ... WHERE status='pending'` on SQLite), stale-claim crash/restart recovery (`recover_stale_jobs`), exponential backoff retries, expiry handling, and per-attempt `ReminderDeliveryAttemptModel` logging.
+- **WhatsApp Delivery Findings (`app/productivity/delivery.py`):**
+  - `WhatsAppReminderDeliveryAdapter` never marks a scheduled reminder `DELIVERED` when outbound WhatsApp initiation is unavailable; it records `status="unsupported"` (`delivery_status="unsupported_outbound_whatsapp"`) and never falls back silently to SMS/email.
+- **NL Integration & Security (`app/productivity/nl_handler.py`, `app/api/productivity_routes.py`):**
+  - Confirmation staging via `SessionModel` working memory (`"Should I schedule it?" -> "Yes"`), clarification on ambiguous times, and strict blocking of untrusted external WhatsApp senders from creating/modifying owner tasks or reminders.
+- **Deployment Requirements:**
+  - Production requires running both the FastAPI web process (`uvicorn app.main:app`) and the persistent worker process (`python -m app.worker`) against the same `DATABASE_URL` (PostgreSQL).
+
+
+------------------------------------------------------------------------
+
+# 23. Phase 6 Implementation Status (Final Integration & Production Readiness)
+
+- **Status:** Final integration, autonomy/confirmation hardening, kill switch, rate limiting, E2E workflows (A–H), and documentation complete. **Python suite: `49 passed in 30.62s` (0 failed, 0 skipped)** including 3 live Sarvam AI tests; **Android Gradle `testDebugUnitTest assembleDebug`: `BUILD SUCCESSFUL`**.
+- **Phase 6 Hardening (`app/security/policy.py`, `0006_phase6_autonomy_and_confirmations`):**
+  - Added 4-tier `AutonomyTier` (`READ_ONLY`, `LOW_RISK`, `CONFIRMATION_REQUIRED`, `BLOCKED`) and deterministic `evaluate_input_policy()` blocking OTP, credential, and financial transfer instructions before LLM execution.
+  - Added `PendingConfirmationModel` (`pending_confirmations`) with 10-minute expiration and one-time `consumed_at` replay protection, plus audit logging for `confirmation_accepted` and `confirmation_dismissed`.
+  - Added global emergency pause / kill switch (`agent_paused` on `ProductivityPreferenceModel`, `POST /api/v1/agent/pause`, `GET /api/v1/agent/status`) halting both `AgentOrchestrator` turns and `PersistentSchedulerWorker` deliveries.
+  - Added `SlidingWindowRateLimiter` on `/api/v1/agent/turn` (`429 Too Many Requests`).
+- **Remaining External Verifications (Not Claimed as Production-Verified):**
+  1. **Managed PostgreSQL / Databricks Lakebase:** `DATABASE_URL` remained `unset`; migrations `0001`–`0006` and queries are verified on SQLite, pending live PostgreSQL/Lakebase execution.
+  2. **Physical Samsung Galaxy A16:** No device was attached over ADB; physical-device notification capture, `RemoteInput`, Share Sheet audio upload, and token rotation/revocation remain pending real-device testing.
+  3. **Outbound WhatsApp Reminder Delivery:** Unsupported via `NotificationListenerService`/`RemoteInput`; reminders persist and report `unsupported_outbound_whatsapp` honestly.
+- **Final Documentation:** Created [FINAL_PROJECT_DOCUMENTATION.md](FINAL_PROJECT_DOCUMENTATION.md).

@@ -61,5 +61,6 @@ class LLMProvider(ABC):
         self,
         messages: list[LLMMessage],
         tools: list[ToolDefinition] | None = None,
+        json_mode: bool = False,
     ) -> LLMResult:
         """Generate a completion (and optional tool calls) from normalized messages."""

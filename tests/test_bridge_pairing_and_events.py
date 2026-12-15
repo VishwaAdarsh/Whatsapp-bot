@@ -93,7 +93,14 @@ def test_bridge_event_idempotency_pause_redacted_and_orchestrator(db_url: str) -
     settings = Settings(app_env="test", agent_api_token=TEST_API_TOKEN, database_url=db_url)
     app = create_app(settings_override=settings)
     app.dependency_overrides[get_llm_provider] = lambda: RecordingStubLLMProvider(
-        [LLMResult(content="Noted from WhatsApp.", model="test-model", provider="test_double")]
+        [
+            LLMResult(
+                content='{"intent":"REMINDER_REQUEST","confidence":0.9}',
+                model="test-model",
+                provider="test_double",
+            ),
+            LLMResult(content="Noted from WhatsApp.", model="test-model", provider="test_double"),
+        ]
     )
     with TestClient(app) as tc:
         device_id, token = _pair_test_device(tc)
@@ -188,3 +195,71 @@ def test_bridge_reply_pending_and_outcome_reporting(db_url: str) -> None:
         )
         assert outcome.status_code == 200
         assert outcome.json()["status"] == "expired"
+
+
+
+def test_bridge_voice_ingest_poc_validation_and_audit(db_url: str) -> None:
+    from app.api.deps import get_stt_provider, get_tts_provider
+    from app.voice.stt_base import SpeechToTextProvider, STTResult
+
+    class _StubSTT(SpeechToTextProvider):
+        provider_name = "stub_stt"
+        model_name = "stub-v1"
+
+        def transcribe(self, audio_bytes: bytes, filename: str, codec: str, language_hint: str | None = None) -> STTResult:
+            return STTResult(
+                transcript="Rahul is coming tomorrow",
+                detected_language="en-IN",
+                confidence=0.95,
+                is_uncertain=False,
+                provider=self.provider_name,
+                model=self.model_name,
+            )
+
+    settings = Settings(app_env="test", agent_api_token=TEST_API_TOKEN, database_url=db_url)
+    app = create_app(settings_override=settings)
+    app.dependency_overrides[get_llm_provider] = lambda: RecordingStubLLMProvider(
+        [
+            LLMResult(content='{"intent":"STATEMENT","confidence":0.95}'),
+            LLMResult(content="Noted."),
+        ]
+    )
+    app.dependency_overrides[get_stt_provider] = lambda: _StubSTT()
+    app.dependency_overrides[get_tts_provider] = lambda: None
+
+    with TestClient(app) as tc:
+        device_id, token = _pair_test_device(tc)
+        headers = {
+            "X-Device-Id": device_id,
+            "Authorization": f"Bearer {token}",
+            "X-Timestamp": str(int(time.time())),
+        }
+
+        # Valid .ogg voice note upload
+        ok_resp = tc.post(
+            "/api/v1/bridge/voice",
+            headers=headers,
+            files={"file": ("voice_note.ogg", b"OggS\x00\x02dummy-opus-bytes", "audio/ogg")},
+        )
+        assert ok_resp.status_code == 200
+        body = ok_resp.json()
+        assert body["status"] == "processed"
+        assert body["transcript"] == "Rahul is coming tomorrow"
+        assert body["device_id"] == device_id
+        assert body["size_bytes"] > 0
+
+        # Unsupported MIME rejected
+        bad_mime = tc.post(
+            "/api/v1/bridge/voice",
+            headers=headers,
+            files={"file": ("notes.txt", b"hello", "text/plain")},
+        )
+        assert bad_mime.status_code == 415
+
+        # Empty audio rejected
+        empty_resp = tc.post(
+            "/api/v1/bridge/voice",
+            headers=headers,
+            files={"file": ("empty.ogg", b"", "audio/ogg")},
+        )
+        assert empty_resp.status_code == 400

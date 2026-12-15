@@ -31,6 +31,7 @@ class RecordingStubLLMProvider(LLMProvider):
         self,
         messages: list[LLMMessage],
         tools: list[ToolDefinition] | None = None,
+        json_mode: bool = False,
     ) -> LLMResult:
         self.recorded_messages.append(list(messages))
         if not self._scripted:

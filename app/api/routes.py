@@ -6,15 +6,26 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy.orm import Session
 
 from app.agent.orchestrator import AgentOrchestrator
-from app.api.deps import get_db, get_orchestrator, require_api_token
+from app.api.deps import enforce_agent_rate_limit, get_db, get_orchestrator, require_api_token
+from app.db.intelligence_repository import IntelligenceRepository
 from app.db.repository import SessionRepository
 from app.db.session import check_database_connection
+from app.intelligence.memory_service import contains_sensitive_secret
 from app.schemas.agent import (
     AgentResponse,
     MessageOut,
     NormalizedInput,
     SessionDetailOut,
     SessionOut,
+)
+from app.schemas.intelligence import (
+    ContactCreateIn,
+    ContactOut,
+    MemoryCategory,
+    MemoryCreateIn,
+    MemoryOut,
+    MemorySourceType,
+    MemoryUpdateIn,
 )
 
 router = APIRouter()
@@ -33,7 +44,7 @@ def health_check(request: Request) -> dict[str, object]:
 @router.post(
     "/api/v1/agent/turn",
     response_model=AgentResponse,
-    dependencies=[Depends(require_api_token)],
+    dependencies=[Depends(require_api_token), Depends(enforce_agent_rate_limit)],
     tags=["agent"],
 )
 def run_agent_turn(
@@ -108,3 +119,242 @@ def get_session_detail(
             for m in messages
         ],
     )
+
+
+
+@router.post(
+    "/api/v1/contacts",
+    response_model=ContactOut,
+    dependencies=[Depends(require_api_token)],
+    tags=["contacts"],
+)
+def create_contact(
+    payload: ContactCreateIn,
+    user_id: str = Query(default="owner", min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+) -> ContactOut:
+    """Create a manually authorized contact record."""
+    contact = IntelligenceRepository(db).create_contact(
+        display_name=payload.display_name,
+        user_id=user_id,
+        aliases=payload.aliases,
+        phone_e164=payload.phone_e164,
+        relationship_label=payload.relationship_label,
+        notes=payload.notes,
+    )
+    return ContactOut(
+        id=contact.id,
+        user_id=contact.user_id,
+        display_name=contact.display_name,
+        aliases=contact.aliases_json or [],
+        phone_e164=contact.phone_e164,
+        relationship_label=contact.relationship_label,
+        notes=contact.notes,
+        created_at=contact.created_at,
+    )
+
+
+@router.get(
+    "/api/v1/contacts",
+    response_model=list[ContactOut],
+    dependencies=[Depends(require_api_token)],
+    tags=["contacts"],
+)
+def list_contacts(
+    user_id: str = Query(default="owner", min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+) -> list[ContactOut]:
+    """List authorized contacts for a user."""
+    rows = IntelligenceRepository(db).list_contacts(user_id=user_id)
+    return [
+        ContactOut(
+            id=c.id,
+            user_id=c.user_id,
+            display_name=c.display_name,
+            aliases=c.aliases_json or [],
+            phone_e164=c.phone_e164,
+            relationship_label=c.relationship_label,
+            notes=c.notes,
+            created_at=c.created_at,
+        )
+        for c in rows
+    ]
+
+
+@router.post(
+    "/api/v1/memories",
+    response_model=MemoryOut,
+    dependencies=[Depends(require_api_token)],
+    tags=["memories"],
+)
+def create_memory(
+    payload: MemoryCreateIn,
+    user_id: str = Query(default="owner", min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+) -> MemoryOut:
+    """Explicitly store or deduplicate a long-term memory."""
+    if contains_sensitive_secret(payload.content):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sensitive credentials, OTPs, or financial numbers cannot be stored as memory.",
+        )
+    mem, _ = IntelligenceRepository(db).upsert_memory(
+        user_id=user_id,
+        category=payload.category.value,
+        content=payload.content,
+        source_type=payload.source_type.value,
+        contact_id=payload.contact_id,
+        confidence=payload.confidence,
+        retention_policy=payload.retention_policy,
+    )
+    return MemoryOut(
+        id=mem.id,
+        user_id=mem.user_id,
+        category=MemoryCategory(mem.category),
+        content=mem.content,
+        source_type=MemorySourceType(mem.source_type),
+        confidence=mem.confidence,
+        is_active=mem.is_active,
+        contact_id=mem.contact_id,
+        created_at=mem.created_at,
+        updated_at=mem.updated_at,
+        last_accessed_at=mem.last_accessed_at,
+    )
+
+
+@router.get(
+    "/api/v1/memories",
+    response_model=list[MemoryOut],
+    dependencies=[Depends(require_api_token)],
+    tags=["memories"],
+)
+def list_memories(
+    user_id: str = Query(default="owner", min_length=1, max_length=64),
+    limit: int = Query(default=50, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> list[MemoryOut]:
+    """List active long-term memories for a user."""
+    rows = IntelligenceRepository(db).list_active_memories(user_id=user_id, limit=limit)
+    return [
+        MemoryOut(
+            id=m.id,
+            user_id=m.user_id,
+            category=MemoryCategory(m.category),
+            content=m.content,
+            source_type=MemorySourceType(m.source_type),
+            confidence=m.confidence,
+            is_active=m.is_active,
+            contact_id=m.contact_id,
+            created_at=m.created_at,
+            updated_at=m.updated_at,
+            last_accessed_at=m.last_accessed_at,
+        )
+        for m in rows
+    ]
+
+
+@router.delete(
+    "/api/v1/memories/{memory_id}",
+    dependencies=[Depends(require_api_token)],
+    tags=["memories"],
+)
+def delete_memory(
+    memory_id: str,
+    user_id: str = Query(default="owner", min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    """Soft-delete (deactivate) a stored memory for a user."""
+    deleted = IntelligenceRepository(db).deactivate_memory(memory_id=memory_id, user_id=user_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
+    return {"memory_id": memory_id, "status": "deleted"}
+
+
+
+@router.patch(
+    "/api/v1/memories/{memory_id}",
+    response_model=MemoryOut,
+    dependencies=[Depends(require_api_token)],
+    tags=["memories"],
+)
+def update_memory(
+    memory_id: str,
+    payload: MemoryUpdateIn,
+    user_id: str = Query(default="owner", min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+) -> MemoryOut:
+    """Explicitly correct/update a stored memory for a user."""
+    if contains_sensitive_secret(payload.content):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Sensitive credentials, OTPs, or financial numbers cannot be stored as memory.",
+        )
+    updated = IntelligenceRepository(db).update_memory_content(
+        memory_id=memory_id,
+        user_id=user_id,
+        new_content=payload.content,
+    )
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Memory not found.")
+    return MemoryOut(
+        id=updated.id,
+        user_id=updated.user_id,
+        category=MemoryCategory(updated.category),
+        content=updated.content,
+        source_type=MemorySourceType(updated.source_type),
+        confidence=updated.confidence,
+        is_active=updated.is_active,
+        contact_id=updated.contact_id,
+        created_at=updated.created_at,
+        updated_at=updated.updated_at,
+        last_accessed_at=updated.last_accessed_at,
+    )
+
+
+
+@router.post(
+    "/api/v1/agent/pause",
+    dependencies=[Depends(require_api_token)],
+    tags=["agent"],
+)
+def set_agent_pause(
+    paused: bool = Query(...),
+    user_id: str = Query(default="owner", min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """Global emergency pause / kill switch for the agent and scheduler."""
+    from app.db.models import ProductivityPreferenceModel
+
+    pref = db.get(ProductivityPreferenceModel, user_id)
+    if pref is None:
+        pref = ProductivityPreferenceModel(user_id=user_id, agent_paused=paused)
+        db.add(pref)
+    else:
+        pref.agent_paused = paused
+    db.commit()
+    SessionRepository(db).record_audit(
+        event_type="agent_emergency_pause",
+        status="paused" if paused else "resumed",
+        actor="owner",
+        detail_json={"user_id": user_id, "agent_paused": paused},
+    )
+    return {"user_id": user_id, "agent_paused": paused}
+
+
+@router.get(
+    "/api/v1/agent/status",
+    dependencies=[Depends(require_api_token)],
+    tags=["agent"],
+)
+def get_agent_status(
+    user_id: str = Query(default="owner", min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """Return current agent pause state and readiness."""
+    from app.db.models import ProductivityPreferenceModel
+
+    pref = db.get(ProductivityPreferenceModel, user_id)
+    return {
+        "user_id": user_id,
+        "agent_paused": pref.agent_paused if pref else False,
+    }

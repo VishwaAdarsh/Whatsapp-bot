@@ -28,7 +28,14 @@ def test_session_and_messages_persist_across_app_restart(db_url: str) -> None:
     settings_1 = Settings(app_env="test", agent_api_token=TEST_API_TOKEN, database_url=db_url)
     app_1 = create_app(settings_override=settings_1)
     app_1.dependency_overrides[get_llm_provider] = lambda: RecordingStubLLMProvider(
-        [LLMResult(content="First reply", model="test-model", provider="test_double")]
+        [
+            LLMResult(
+                content='{"intent":"GENERAL_QUESTION","confidence":0.95}',
+                model="test-model",
+                provider="test_double",
+            ),
+            LLMResult(content="First reply", model="test-model", provider="test_double"),
+        ]
     )
     with TestClient(app_1) as client_1:
         r1 = client_1.post(

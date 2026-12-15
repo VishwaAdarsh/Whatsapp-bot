@@ -85,3 +85,23 @@ class PendingReplyInstructionOut(BaseModel):
 class ReplyOutcomeRequest(BaseModel):
     status: str = Field(..., pattern="^(accepted|failed|expired)$")
     failure_reason: str | None = Field(default=None, max_length=255)
+
+
+
+class VoiceIngestAck(BaseModel):
+    ingest_id: str
+    device_id: str
+    filename: str
+    content_type: str
+    size_bytes: int
+    status: str  # "processed" | "duplicate"
+    transcript: str | None = None
+    detected_language: str | None = None
+    transcript_confidence: float | None = None
+    is_uncertain: bool = False
+    session_id: str | None = None
+    agent_reply: str | None = None
+    proactive_suggestion: str | None = None
+    tts_generated: bool = False
+    tts_content_type: str | None = None
+    audio_delivery_supported: bool = False
