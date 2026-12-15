@@ -35,6 +35,7 @@ class IntelligenceRepository:
         phone_e164: str | None = None,
         relationship_label: str | None = None,
         notes: str | None = None,
+        auto_reply_enabled: bool = False,
     ) -> ContactModel:
         contact = ContactModel(
             user_id=user_id,
@@ -45,8 +46,21 @@ class IntelligenceRepository:
             relationship_label=relationship_label,
             notes=notes,
             is_authorized=True,
+            auto_reply_enabled=auto_reply_enabled,
         )
         self._db.add(contact)
+        self._db.commit()
+        self._db.refresh(contact)
+        return contact
+
+    def set_contact_auto_reply(
+        self, contact_id: str, enabled: bool, user_id: str = "owner"
+    ) -> ContactModel | None:
+        contact = self._db.get(ContactModel, contact_id)
+        if contact is None or contact.user_id != user_id:
+            return None
+        contact.auto_reply_enabled = enabled
+        contact.updated_at = _utcnow()
         self._db.commit()
         self._db.refresh(contact)
         return contact

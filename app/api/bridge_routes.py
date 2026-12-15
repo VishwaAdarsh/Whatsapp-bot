@@ -263,33 +263,51 @@ def ingest_bridge_event(
     ):
         from datetime import datetime, timedelta, timezone
         from sqlalchemy import desc, select
+        from app.db.models import ContactModel
+        from app.intelligence.contact_resolver import ContactResolver
+        from app.security.policy import evaluate_input_policy
 
-        recent_cutoff = datetime.now(timezone.utc) - timedelta(seconds=30)
-        recent_reply = db.scalars(
-            select(ReplyInstructionModel)
-            .where(
-                ReplyInstructionModel.device_id == device.id,
-                ReplyInstructionModel.conversation_identifier == conv_id,
-                ReplyInstructionModel.created_at >= recent_cutoff,
-            )
-            .order_by(desc(ReplyInstructionModel.created_at))
-            .limit(1)
-        ).first()
+        # Check selective auto-reply policy:
+        # - Unknown/unsaved sender ("unresolved"): ALWAYS eligible for Garvit auto-reply.
+        # - Saved contact ("resolved"): eligible ONLY if contact.auto_reply_enabled is True.
+        sender_lookup = event.sender_display_name or conv_id
+        res_contact = ContactResolver(db).resolve(sender_lookup, user_id="owner")
+        sender_allowed = False
+        if res_contact.status == "unresolved":
+            sender_allowed = True
+        elif res_contact.status == "resolved" and res_contact.resolved_contact is not None:
+            contact_row = db.get(ContactModel, res_contact.resolved_contact.id)
+            sender_allowed = bool(contact_row and contact_row.auto_reply_enabled)
 
-        is_echo = recent_reply is not None and recent_reply.reply_text.strip() == text
-        if recent_reply is None and not is_echo:
-            reply_row = ReplyInstructionModel(
-                device_id=device.id,
-                session_id=agent_resp.session_id,
-                conversation_identifier=conv_id,
-                reply_text=agent_resp.reply[:1000],
-                status="pending",
-            )
-            db.add(reply_row)
-            db.commit()
-            db.refresh(reply_row)
-            pending_reply_id = reply_row.id
-            pending_reply_text = reply_row.reply_text
+        # Never auto-reply to sensitive OTP/financial/credential triggers
+        sensitive_check = evaluate_input_policy(text, is_untrusted_external=False)
+        if sender_allowed and sensitive_check.allowed:
+            recent_cutoff = datetime.now(timezone.utc) - timedelta(seconds=30)
+            recent_reply = db.scalars(
+                select(ReplyInstructionModel)
+                .where(
+                    ReplyInstructionModel.device_id == device.id,
+                    ReplyInstructionModel.conversation_identifier == conv_id,
+                    ReplyInstructionModel.created_at >= recent_cutoff,
+                )
+                .order_by(desc(ReplyInstructionModel.created_at))
+                .limit(1)
+            ).first()
+
+            is_echo = recent_reply is not None and recent_reply.reply_text.strip() == text
+            if recent_reply is None and not is_echo:
+                reply_row = ReplyInstructionModel(
+                    device_id=device.id,
+                    session_id=agent_resp.session_id,
+                    conversation_identifier=conv_id,
+                    reply_text=agent_resp.reply[:1000],
+                    status="pending",
+                )
+                db.add(reply_row)
+                db.commit()
+                db.refresh(reply_row)
+                pending_reply_id = reply_row.id
+                pending_reply_text = reply_row.reply_text
 
     logger.info(
         "Bridge event processed",

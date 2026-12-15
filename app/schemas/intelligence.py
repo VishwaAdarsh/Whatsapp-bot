@@ -104,6 +104,7 @@ class ContactCreateIn(BaseModel):
     phone_e164: str | None = Field(default=None, max_length=32)
     relationship_label: str | None = Field(default=None, max_length=128)
     notes: str | None = Field(default=None, max_length=2000)
+    auto_reply_enabled: bool = False
 
 
 class ContactOut(BaseModel):
@@ -114,6 +115,7 @@ class ContactOut(BaseModel):
     phone_e164: str | None
     relationship_label: str | None
     notes: str | None
+    auto_reply_enabled: bool = False
     created_at: datetime
 
 

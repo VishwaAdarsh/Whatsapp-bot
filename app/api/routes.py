@@ -141,6 +141,7 @@ def create_contact(
         phone_e164=payload.phone_e164,
         relationship_label=payload.relationship_label,
         notes=payload.notes,
+        auto_reply_enabled=payload.auto_reply_enabled,
     )
     return ContactOut(
         id=contact.id,
@@ -150,6 +151,7 @@ def create_contact(
         phone_e164=contact.phone_e164,
         relationship_label=contact.relationship_label,
         notes=contact.notes,
+        auto_reply_enabled=contact.auto_reply_enabled,
         created_at=contact.created_at,
     )
 
@@ -175,10 +177,42 @@ def list_contacts(
             phone_e164=c.phone_e164,
             relationship_label=c.relationship_label,
             notes=c.notes,
+            auto_reply_enabled=c.auto_reply_enabled,
             created_at=c.created_at,
         )
         for c in rows
     ]
+
+
+@router.patch(
+    "/api/v1/contacts/{contact_id}/auto-reply",
+    response_model=ContactOut,
+    dependencies=[Depends(require_api_token)],
+    tags=["contacts"],
+)
+def toggle_contact_auto_reply(
+    contact_id: str,
+    enabled: bool = Query(...),
+    user_id: str = Query(default="owner", min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+) -> ContactOut:
+    """Select or unselect a contact for agentic WhatsApp auto-replies."""
+    updated = IntelligenceRepository(db).set_contact_auto_reply(
+        contact_id=contact_id, enabled=enabled, user_id=user_id
+    )
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Contact not found.")
+    return ContactOut(
+        id=updated.id,
+        user_id=updated.user_id,
+        display_name=updated.display_name,
+        aliases=updated.aliases_json or [],
+        phone_e164=updated.phone_e164,
+        relationship_label=updated.relationship_label,
+        notes=updated.notes,
+        auto_reply_enabled=updated.auto_reply_enabled,
+        created_at=updated.created_at,
+    )
 
 
 @router.post(
