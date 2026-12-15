@@ -140,6 +140,24 @@ class WhatsAppNotificationParserTest {
     }
 
     @Test
+    fun `ignores self echo notifications from You`() {
+        val snapshot = RawNotificationSnapshot(
+            packageName = "com.whatsapp",
+            notificationKey = "0|com.whatsapp|self1",
+            postTimeMs = 1700000000000L,
+            isGroupSummary = false,
+            title = "Adarsh",
+            text = "You: Hello!",
+            conversationTitle = "Adarsh",
+            isGroupConversation = false,
+            latestSenderName = "You",
+            latestMessageText = "Hello!",
+            replyActions = emptyList()
+        )
+        assertNull(WhatsAppNotificationParser.parseSnapshot(snapshot, "dev-1"))
+    }
+
+    @Test
     fun `validates https-only backend urls`() {
         assertTrue(BridgeConfig.isValidHttpsUrl("https://agent.example.com"))
         assertFalse(BridgeConfig.isValidHttpsUrl("http://agent.example.com"))

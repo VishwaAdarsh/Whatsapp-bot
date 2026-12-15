@@ -29,6 +29,13 @@ data class ReplyDispatchResult(
  */
 object RemoteInputReplyExecutor {
     private val cache = ConcurrentHashMap<String, CachedReplyTarget>()
+    private val recentReplies = ConcurrentHashMap<String, Long>()
+
+    fun wasRecentlyReplied(conversationIdentifier: String?, cooldownMs: Long = 20_000L): Boolean {
+        if (conversationIdentifier.isNullOrBlank()) return false
+        val lastMs = recentReplies[conversationIdentifier] ?: return false
+        return (System.currentTimeMillis() - lastMs) < cooldownMs
+    }
 
     fun cacheFromNotification(sbn: StatusBarNotification, conversationIdentifier: String?) {
         if (conversationIdentifier.isNullOrBlank()) return
@@ -88,6 +95,7 @@ object RemoteInputReplyExecutor {
         return try {
             target.actionIntent.send(context, 0, fillInIntent)
             cache.remove(conversationIdentifier)
+            recentReplies[conversationIdentifier] = System.currentTimeMillis()
             ReplyDispatchResult("accepted")
         } catch (_: PendingIntent.CanceledException) {
             cache.remove(conversationIdentifier)

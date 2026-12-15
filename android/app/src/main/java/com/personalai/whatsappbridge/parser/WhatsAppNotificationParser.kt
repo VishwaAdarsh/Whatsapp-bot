@@ -42,6 +42,12 @@ object WhatsAppNotificationParser {
 
         val sender = snapshot.latestSenderName?.trim()?.takeIf { it.isNotEmpty() }
             ?: snapshot.title?.trim()?.takeIf { it.isNotEmpty() }
+        // Ignore self-echo notifications ("You" / "You: ...") triggered after RemoteInput replies
+        if (sender.equals("You", ignoreCase = true) ||
+            (trimmedText != null && trimmedText.startsWith("You:", ignoreCase = true))
+        ) {
+            return null
+        }
         val conversationId = snapshot.conversationTitle?.trim()?.takeIf { it.isNotEmpty() }
             ?: sender
 
@@ -155,7 +161,10 @@ object WhatsAppNotificationParser {
         text: String,
         postTimeMs: Long
     ): String {
-        val raw = "$packageName|$key|$sender|$text|$postTimeMs"
+        // Use 5-minute bucket instead of exact millisecond postTimeMs so WhatsApp notification
+        // re-posts of the exact same message produce the same deduplication eventId.
+        val timeBucket = postTimeMs / 300_000L
+        val raw = "$packageName|$key|$sender|$text|$timeBucket"
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }.take(40)
     }
