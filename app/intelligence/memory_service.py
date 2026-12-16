@@ -125,6 +125,8 @@ class MemoryService:
 
         if contact_id and mem.contact_id == contact_id:
             score += 3.0
+        if mem.content.startswith("CURRENT_SITUATION:"):
+            score += 5.0
         if mem.category == "USER_PREFERENCE":
             score += 0.5
         if mem.source_type == "user_stated":

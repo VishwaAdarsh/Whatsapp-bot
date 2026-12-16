@@ -15,6 +15,7 @@ dependencies = [
     "openai>=1.55.0",
     "sarvamai>=0.1.50",
     "tzdata>=2024.2",
+    "pypdf>=5.0.0",
 ]
 
 [project.optional-dependencies]

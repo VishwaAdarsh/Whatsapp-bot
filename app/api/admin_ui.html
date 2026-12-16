@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Garvit Admin — Situation & Knowledge Console</title>
+  <style>
+    :root {
+      --bg: #0f172a; --card: #1e293b; --border: #334155;
+      --text: #f8fafc; --muted: #94a3b8; --accent: #22c55e;
+      --accent-hover: #16a34a; --danger: #ef4444; --warn: #f59e0b;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5; padding: 24px 16px;
+    }
+    .wrap { max-width: 900px; margin: 0 auto; }
+    h1 { font-size: 1.5rem; margin: 0 0 4px; }
+    .sub { color: var(--muted); font-size: 0.9rem; margin-bottom: 20px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 18px; margin-bottom: 16px;
+    }
+    .card h2 { font-size: 1.05rem; margin: 0 0 12px; display: flex; justify-content: space-between; align-items: center; }
+    label { display: block; font-size: 0.85rem; color: var(--muted); margin-bottom: 6px; }
+    input[type="text"], input[type="password"], input[type="number"], textarea {
+      width: 100%; background: #0b1220; color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+      font: inherit; margin-bottom: 10px;
+    }
+    textarea { min-height: 90px; resize: vertical; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    button {
+      background: var(--accent); color: #052e16; font-weight: 600;
+      border: none; border-radius: 8px; padding: 9px 16px; cursor: pointer; font-size: 0.9rem;
+    }
+    button:hover { background: var(--accent-hover); }
+    button.secondary { background: #334155; color: var(--text); }
+    button.danger { background: var(--danger); color: #fff; }
+    button.warn { background: var(--warn); color: #1f1300; }
+    .pill {
+      display: inline-block; padding: 3px 10px; border-radius: 999px;
+      font-size: 0.78rem; font-weight: 600; background: #14532d; color: #86efac;
+    }
+    .pill.paused { background: #7f1d1d; color: #fecaca; }
+    .item {
+      border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+      margin-bottom: 8px; display: flex; justify-content: space-between; gap: 12px; align-items: flex-start;
+      background: #0b1220;
+    }
+    .item-meta { font-size: 0.75rem; color: var(--muted); margin-bottom: 4px; }
+    .msg { font-size: 0.88rem; margin-top: 8px; color: #86efac; }
+    .msg.err { color: #fca5a5; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Garvit Admin Console</h1>
+    <div class="sub">Train Simran's WhatsApp assistant with your current situation, text notes, and PDFs (stored in Lakebase).</div>
+
+    <div class="card" id="authCard">
+      <h2>1. Admin Authentication</h2>
+      <label for="tokenInput">AGENT_API_TOKEN</label>
+      <div class="row">
+        <input type="password" id="tokenInput" placeholder="Paste your AGENT_API_TOKEN" style="flex:1; margin-bottom:0;" />
+        <button onclick="connectAdmin()">Unlock Console</button>
+      </div>
+      <div id="authMsg" class="msg"></div>
+    </div>
+
+    <div id="consoleBody" class="hidden">
+      <div class="card">
+        <h2>
+          <span>Agent Status</span>
+          <span id="statusPill" class="pill">ACTIVE</span>
+        </h2>
+        <div class="row">
+          <button class="warn" id="pauseBtn" onclick="togglePause()">Pause Agent</button>
+          <button class="secondary" onclick="loadOverview()">Refresh</button>
+          <button class="secondary" onclick="logout()">Lock</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2. Current Situation (Live Status for Garvit)</h2>
+        <div id="activeSituationBox" class="item-meta">No active situation set.</div>
+        <label for="situationInput">What is your current situation?</label>
+        <textarea id="situationInput" placeholder="e.g., Aaj main college me 4 PM tak busy hoon, shaam 5 baje ke baad reply karungi."></textarea>
+        <div class="row">
+          <input type="number" id="expiryHours" placeholder="Auto-expire hours (optional, e.g. 6)" min="1" max="720" style="width:240px; margin-bottom:0;" />
+          <button onclick="saveSituation()">Update Situation</button>
+          <button class="danger" onclick="clearSituation()">Clear Situation</button>
+        </div>
+        <div id="sitMsg" class="msg"></div>
+      </div>
+
+      <div class="card">
+        <h2>3. Train with Text / FAQ</h2>
+        <label for="textTitle">Title</label>
+        <input type="text" id="textTitle" placeholder="e.g., College Schedule / FAQ" />
+        <label for="textContent">Information / Notes</label>
+        <textarea id="textContent" placeholder="Paste schedule, rules, project info, or FAQs here..."></textarea>
+        <button onclick="uploadText()">Save Text Knowledge</button>
+        <div id="textMsg" class="msg"></div>
+      </div>
+
+      <div class="card">
+        <h2>4. Train with PDF Document</h2>
+        <label for="pdfTitle">Document Title (optional)</label>
+        <input type="text" id="pdfTitle" placeholder="e.g., Timetable.pdf or Event Brochure" />
+        <label for="pdfFile">Choose PDF (max 10 MB, selectable text)</label>
+        <div class="row">
+          <input type="file" id="pdfFile" accept=".pdf,application/pdf" style="color:var(--muted);" />
+          <button onclick="uploadPdf()">Upload &amp; Train PDF</button>
+        </div>
+        <div id="pdfMsg" class="msg"></div>
+      </div>
+
+      <div class="card">
+        <h2>5. Selective Auto-Reply Contacts (Unknown numbers always ON)</h2>
+        <div class="row" style="margin-bottom:10px;">
+          <input type="text" id="newContactName" placeholder="Contact name (as in WhatsApp)" style="flex:1; margin-bottom:0;" />
+          <input type="text" id="newContactRel" placeholder="Label (e.g. Friend)" style="width:180px; margin-bottom:0;" />
+          <button onclick="addContact()">Add &amp; Enable</button>
+        </div>
+        <div id="contactsList"></div>
+      </div>
+
+      <div class="card">
+        <h2>6. Saved Knowledge &amp; Memories</h2>
+        <div id="memoriesList"></div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let isPaused = false;
+    function getToken() { return sessionStorage.getItem("garvit_admin_token") || ""; }
+    function headers(extra = {}) { return { "Authorization": "Bearer " + getToken(), ...extra }; }
+    function setMsg(id, text, isErr = false) {
+      const el = document.getElementById(id);
+      el.textContent = text;
+      el.className = "msg" + (isErr ? " err" : "");
+    }
+
+    async function connectAdmin() {
+      const tok = document.getElementById("tokenInput").value.trim();
+      if (!tok) return setMsg("authMsg", "Please enter AGENT_API_TOKEN.", true);
+      sessionStorage.setItem("garvit_admin_token", tok);
+      const ok = await loadOverview();
+      if (ok) {
+        document.getElementById("authCard").classList.add("hidden");
+        document.getElementById("consoleBody").classList.remove("hidden");
+      } else {
+        sessionStorage.removeItem("garvit_admin_token");
+      }
+    }
+
+    function logout() {
+      sessionStorage.removeItem("garvit_admin_token");
+      location.reload();
+    }
+
+    async function loadOverview() {
+      try {
+        const res = await fetch("/api/v1/admin/overview", { headers: headers() });
+        if (!res.ok) {
+          setMsg("authMsg", "Authentication failed (" + res.status + ").", true);
+          return false;
+        }
+        const data = await res.json();
+        isPaused = !!data.agent_paused;
+        const pill = document.getElementById("statusPill");
+        pill.textContent = isPaused ? "PAUSED" : "ACTIVE";
+        pill.className = "pill" + (isPaused ? " paused" : "");
+        document.getElementById("pauseBtn").textContent = isPaused ? "Resume Agent" : "Pause Agent";
+
+        const sitBox = document.getElementById("activeSituationBox");
+        if (data.current_situation) {
+          sitBox.textContent = "Active: " + data.current_situation.content.replace(/^CURRENT_SITUATION:\s*/, "");
+        } else {
+          sitBox.textContent = "No active situation set.";
+        }
+
+        const cList = document.getElementById("contactsList");
+        cList.innerHTML = data.contacts.length ? "" : '<div class="item-meta">No saved contacts yet. Unknown numbers always receive Garvit auto-replies.</div>';
+        data.contacts.forEach(c => {
+          const div = document.createElement("div");
+          div.className = "item";
+          div.innerHTML = `<div><strong>${escapeHtml(c.display_name)}</strong> <span class="item-meta">(${escapeHtml(c.relationship_label || "Contact")})</span></div>
+            <button class="${c.auto_reply_enabled ? "" : "secondary"}" onclick="toggleContact('${c.id}', ${!c.auto_reply_enabled})">${c.auto_reply_enabled ? "Auto-Reply ON" : "Auto-Reply OFF"}</button>`;
+          cList.appendChild(div);
+        });
+
+        const mList = document.getElementById("memoriesList");
+        mList.innerHTML = data.memories.length ? "" : '<div class="item-meta">No knowledge or memories saved yet.</div>';
+        data.memories.forEach(m => {
+          const div = document.createElement("div");
+          div.className = "item";
+          div.innerHTML = `<div style="flex:1;"><div class="item-meta">${escapeHtml(m.category)} • ${escapeHtml(m.source_type)}</div><div>${escapeHtml(m.content)}</div></div>
+            <button class="danger" onclick="deleteMemory('${m.id}')">Delete</button>`;
+          mList.appendChild(div);
+        });
+        return true;
+      } catch (e) {
+        setMsg("authMsg", "Network error: " + e.message, true);
+        return false;
+      }
+    }
+
+    async function togglePause() {
+      await fetch(`/api/v1/agent/pause?paused=${!isPaused}`, { method: "POST", headers: headers() });
+      await loadOverview();
+    }
+
+    async function saveSituation() {
+      const situation = document.getElementById("situationInput").value.trim();
+      const exp = document.getElementById("expiryHours").value.trim();
+      if (!situation) return setMsg("sitMsg", "Enter a situation first.", true);
+      const body = { situation };
+      if (exp) body.expires_in_hours = parseInt(exp, 10);
+      const res = await fetch("/api/v1/admin/situation", {
+        method: "POST", headers: headers({ "Content-Type": "application/json" }), body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      if (!res.ok) return setMsg("sitMsg", data.detail || "Failed", true);
+      document.getElementById("situationInput").value = "";
+      setMsg("sitMsg", "Situation updated in Lakebase!");
+      await loadOverview();
+    }
+
+    async function clearSituation() {
+      await fetch("/api/v1/admin/situation", { method: "DELETE", headers: headers() });
+      setMsg("sitMsg", "Situation cleared.");
+      await loadOverview();
+    }
+
+    async function uploadText() {
+      const title = document.getElementById("textTitle").value.trim() || "Owner Notes";
+      const text = document.getElementById("textContent").value.trim();
+      if (!text) return setMsg("textMsg", "Enter text first.", true);
+      const res = await fetch("/api/v1/admin/knowledge/text", {
+        method: "POST", headers: headers({ "Content-Type": "application/json" }), body: JSON.stringify({ title, text })
+      });
+      const data = await res.json();
+      if (!res.ok) return setMsg("textMsg", data.detail || "Failed", true);
+      document.getElementById("textContent").value = "";
+      setMsg("textMsg", `Saved ${data.chunks_saved} chunk(s) to Lakebase!`);
+      await loadOverview();
+    }
+
+    async function uploadPdf() {
+      const fileInput = document.getElementById("pdfFile");
+      if (!fileInput.files.length) return setMsg("pdfMsg", "Select a PDF file first.", true);
+      const form = new FormData();
+      form.append("file", fileInput.files[0]);
+      form.append("title", document.getElementById("pdfTitle").value.trim());
+      const res = await fetch("/api/v1/admin/knowledge/pdf", {
+        method: "POST", headers: headers(), body: form
+      });
+      const data = await res.json();
+      if (!res.ok) return setMsg("pdfMsg", data.detail || "PDF upload failed", true);
+      fileInput.value = "";
+      setMsg("pdfMsg", `PDF parsed & saved (${data.chunks_saved} chunks)!`);
+      await loadOverview();
+    }
+
+    async function addContact() {
+      const display_name = document.getElementById("newContactName").value.trim();
+      const relationship_label = document.getElementById("newContactRel").value.trim() || null;
+      if (!display_name) return;
+      await fetch("/api/v1/contacts", {
+        method: "POST",
+        headers: headers({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ display_name, relationship_label, auto_reply_enabled: true })
+      });
+      document.getElementById("newContactName").value = "";
+      document.getElementById("newContactRel").value = "";
+      await loadOverview();
+    }
+
+    async function toggleContact(id, enabled) {
+      await fetch(`/api/v1/contacts/${id}/auto-reply?enabled=${enabled}`, { method: "PATCH", headers: headers() });
+      await loadOverview();
+    }
+
+    async function deleteMemory(id) {
+      await fetch(`/api/v1/memories/${id}`, { method: "DELETE", headers: headers() });
+      await loadOverview();
+    }
+
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, ch => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[ch]));
+    }
+
+    if (getToken()) {
+      loadOverview().then(ok => {
+        if (ok) {
+          document.getElementById("authCard").classList.add("hidden");
+          document.getElementById("consoleBody").classList.remove("hidden");
+        }
+      });
+    }
+  </script>
+</body>
+</html>

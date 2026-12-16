@@ -9,6 +9,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from app.agent.orchestrator import SessionAccessError, SessionNotFoundError
+from app.api.admin_routes import admin_router
 from app.api.bridge_routes import bridge_router
 from app.api.productivity_routes import productivity_router
 from app.api.routes import router
@@ -105,6 +106,7 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     app.include_router(router)
     app.include_router(bridge_router)
     app.include_router(productivity_router)
+    app.include_router(admin_router)
     return app
 
 
