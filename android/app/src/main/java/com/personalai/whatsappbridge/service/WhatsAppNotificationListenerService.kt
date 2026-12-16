@@ -48,8 +48,8 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
         val snapshot = WhatsAppNotificationParser.extractSnapshot(sbn)
         val event = WhatsAppNotificationParser.parseSnapshot(snapshot, creds.deviceId) ?: return
 
-        // Suppress WhatsApp notification re-posts immediately after a RemoteInput reply
-        if (RemoteInputReplyExecutor.wasRecentlyReplied(event.conversationIdentifier)) {
+        // Suppress only immediate RemoteInput re-posts (3s) or exact reply echoes (60s)
+        if (RemoteInputReplyExecutor.shouldSuppressEcho(event.conversationIdentifier, event.messageText)) {
             return
         }
 

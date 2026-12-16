@@ -290,7 +290,7 @@ def ingest_bridge_event(
         # Never auto-reply to sensitive OTP/financial/credential triggers
         sensitive_check = evaluate_input_policy(text, is_untrusted_external=False)
         if sender_allowed and sensitive_check.allowed:
-            recent_cutoff = datetime.now(timezone.utc) - timedelta(seconds=30)
+            recent_cutoff = datetime.now(timezone.utc) - timedelta(seconds=5)
             recent_reply = db.scalars(
                 select(ReplyInstructionModel)
                 .where(
@@ -302,7 +302,18 @@ def ingest_bridge_event(
                 .limit(1)
             ).first()
 
-            is_echo = recent_reply is not None and recent_reply.reply_text.strip() == text
+            echo_cutoff = datetime.now(timezone.utc) - timedelta(seconds=60)
+            last_reply = db.scalars(
+                select(ReplyInstructionModel)
+                .where(
+                    ReplyInstructionModel.device_id == device.id,
+                    ReplyInstructionModel.conversation_identifier == conv_id,
+                    ReplyInstructionModel.created_at >= echo_cutoff,
+                )
+                .order_by(desc(ReplyInstructionModel.created_at))
+                .limit(1)
+            ).first()
+            is_echo = last_reply is not None and last_reply.reply_text.strip() == text
             if recent_reply is None and not is_echo:
                 reply_row = ReplyInstructionModel(
                     device_id=device.id,

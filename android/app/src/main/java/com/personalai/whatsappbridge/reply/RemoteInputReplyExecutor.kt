@@ -27,14 +27,27 @@ data class ReplyDispatchResult(
  * Caches active WhatsApp RemoteInput reply actions and executes them safely.
  * Never invents delivery guarantees: reports whether PendingIntent.send() was accepted or failed.
  */
+data class LastSentReply(
+    val replyText: String,
+    val sentAtMs: Long
+)
+
 object RemoteInputReplyExecutor {
     private val cache = ConcurrentHashMap<String, CachedReplyTarget>()
-    private val recentReplies = ConcurrentHashMap<String, Long>()
+    private val recentReplies = ConcurrentHashMap<String, LastSentReply>()
 
-    fun wasRecentlyReplied(conversationIdentifier: String?, cooldownMs: Long = 20_000L): Boolean {
+    fun shouldSuppressEcho(
+        conversationIdentifier: String?,
+        messageText: String?,
+        burstWindowMs: Long = 3_000L,
+        echoWindowMs: Long = 60_000L
+    ): Boolean {
         if (conversationIdentifier.isNullOrBlank()) return false
-        val lastMs = recentReplies[conversationIdentifier] ?: return false
-        return (System.currentTimeMillis() - lastMs) < cooldownMs
+        val last = recentReplies[conversationIdentifier] ?: return false
+        val elapsed = System.currentTimeMillis() - last.sentAtMs
+        if (elapsed < burstWindowMs) return true
+        val incoming = messageText?.trim().orEmpty()
+        return elapsed < echoWindowMs && incoming.isNotEmpty() && incoming == last.replyText.trim()
     }
 
     fun cacheFromNotification(sbn: StatusBarNotification, conversationIdentifier: String?) {
@@ -95,7 +108,10 @@ object RemoteInputReplyExecutor {
         return try {
             target.actionIntent.send(context, 0, fillInIntent)
             cache.remove(conversationIdentifier)
-            recentReplies[conversationIdentifier] = System.currentTimeMillis()
+            recentReplies[conversationIdentifier] = LastSentReply(
+                replyText = replyText,
+                sentAtMs = System.currentTimeMillis()
+            )
             ReplyDispatchResult("accepted")
         } catch (_: PendingIntent.CanceledException) {
             cache.remove(conversationIdentifier)
