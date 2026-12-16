@@ -130,15 +130,24 @@ class AgentOrchestrator:
         )
 
         # 2. Short-term context retrieval (bounded by session)
+        context_limit = min(self._max_context_messages, 8) if is_untrusted_external else self._max_context_messages
         history = self._repo.get_recent_messages(
             session_id=session.id,
-            limit=self._max_context_messages,
+            limit=context_limit,
         )
         prior_context_lines = [f"{m.role}: {m.content}" for m in history[:-1]]
 
         # 3. Intent classification & entity/time extraction
+        # Fast-path for live WhatsApp text notifications (event_type == "notification_posted"):
+        # skip the extra LLM classifier call because external senders cannot persist
+        # memories or create tasks/reminders, cutting reply latency in half.
+        is_live_notification = (
+            is_untrusted_external
+            and payload.channel == "whatsapp_android"
+            and (payload.metadata or {}).get("event_type") == "notification_posted"
+        )
         classification: IntentClassificationResult | None = None
-        if self._classifier is not None:
+        if self._classifier is not None and not is_live_notification:
             try:
                 classification = self._classifier.classify(
                     message=payload.message,
@@ -203,6 +212,14 @@ class AgentOrchestrator:
             )
 
             tool_defs = self._tools.list_definitions()
+            if is_untrusted_external:
+                msg_lower = payload.message.lower()
+                needs_time_tool = any(
+                    k in msg_lower
+                    for k in ("time", "date", "samay", "baje", "tarikh", "today", "aaj", "kal", "day")
+                )
+                if not needs_time_tool:
+                    tool_defs = []
             seen_calls: dict[tuple[str, str], str] = {}
 
             for iteration in range(self._max_tool_iterations):

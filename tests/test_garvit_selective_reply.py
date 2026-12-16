@@ -36,20 +36,15 @@ def test_garvit_intro_first_turn_only_and_selective_contact_control(db_url: str)
     app = create_app(settings_override=settings)
     stub = RecordingStubLLMProvider(
         [
-            # 1. Unknown number first turn -> intro injected
-            LLMResult(content='{"intent":"GENERAL_QUESTION","confidence":0.9}'),
+            # 1. Unknown number first turn -> intro injected (single fast LLM call)
             LLMResult(content="Hey I'm Garvit, Simran's personal assistant. How can I help you? For any serious query or personal talk you may call my boss. Yes, tell me!"),
             # 2. Unknown number second turn -> no intro repeated
-            LLMResult(content='{"intent":"GENERAL_QUESTION","confidence":0.9}'),
             LLMResult(content="Sure, let me note that."),
             # 3. Saved contact with auto_reply_enabled=False -> NO pending_reply_id
-            LLMResult(content='{"intent":"GENERAL_QUESTION","confidence":0.9}'),
             LLMResult(content="Summary for owner."),
             # 4. Saved contact after auto_reply_enabled=True -> pending_reply_id returned
-            LLMResult(content='{"intent":"GENERAL_QUESTION","confidence":0.9}'),
             LLMResult(content="Hey I'm Garvit, Simran's personal assistant. How can I help you?"),
             # 5. Unknown number asking for OTP -> sensitive_check blocks auto-reply
-            LLMResult(content='{"intent":"GENERAL_QUESTION","confidence":0.9}'),
             LLMResult(content="I cannot share OTPs."),
         ]
     )
@@ -86,7 +81,7 @@ def test_garvit_intro_first_turn_only_and_selective_contact_control(db_url: str)
         )
         assert r_unk1.status_code == 200
         assert r_unk1.json()["pending_reply_id"] is not None
-        first_prompt = "\n".join(m.content or "" for m in stub.recorded_messages[1])
+        first_prompt = "\n".join(m.content or "" for m in stub.recorded_messages[0])
         assert "FIRST MESSAGE RULE" in first_prompt
 
         # 2. Unknown number second message -> SUBSEQUENT MESSAGE RULE injected
@@ -105,7 +100,7 @@ def test_garvit_intro_first_turn_only_and_selective_contact_control(db_url: str)
             },
         )
         assert r_unk2.status_code == 200
-        second_prompt = "\n".join(m.content or "" for m in stub.recorded_messages[3])
+        second_prompt = "\n".join(m.content or "" for m in stub.recorded_messages[1])
         assert "SUBSEQUENT MESSAGE RULE" in second_prompt
 
         # 3. Saved contact with auto_reply_enabled=False -> NO auto-reply

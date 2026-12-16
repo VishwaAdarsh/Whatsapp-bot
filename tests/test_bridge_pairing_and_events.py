@@ -276,7 +276,6 @@ def test_bridge_opt_in_auto_reply_queues_pending_reply(db_url: str) -> None:
     app = create_app(settings_override=settings)
     app.dependency_overrides[get_llm_provider] = lambda: RecordingStubLLMProvider(
         [
-            LLMResult(content='{"intent":"GENERAL_QUESTION","confidence":0.9}'),
             LLMResult(content="Hello! Main aapki kaise madad kar sakta hoon?"),
         ]
     )
