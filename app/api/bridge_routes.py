@@ -211,7 +211,15 @@ def ingest_bridge_event(
         return BridgeEventAck(event_id=event.event_id, status="ignored_paused")
 
     text = (event.message_text or "").strip()
-    if event.is_redacted or not text:
+    _system_texts = {
+        "checking for new messages",
+        "checking for new calls",
+        "ongoing voice call",
+        "ongoing video call",
+        "incoming voice call",
+        "incoming video call",
+    }
+    if event.is_redacted or not text or text.lower() in _system_texts:
         bridge_repo.record_processed_event(
             idempotency_key=idem_key,
             device_id=device.id,

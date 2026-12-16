@@ -275,8 +275,20 @@ class AgentOrchestrator:
                         )
                     )
 
-        if final_reply is None:
-            final_reply = "I reached the tool execution limit before completing a final response."
+        if not (final_reply or "").strip():
+            if is_untrusted_external:
+                is_first_turn = not any(m.role == "assistant" for m in history)
+                if is_first_turn:
+                    final_reply = (
+                        "Hey I'm Garvit, Simran's personal assistant. How can I help you? "
+                        "For any serious query or personal talk you may call my boss."
+                    )
+                else:
+                    final_reply = "Hey! How can I help you?"
+            elif final_reply is None:
+                final_reply = "I reached the tool execution limit before completing a final response."
+            else:
+                final_reply = "I'm here! Could you please rephrase or share a bit more detail?"
 
         # 7. Memory candidate evaluation (strictly guarded against untrusted/sensitive data)
         memory_outcome = "none"
