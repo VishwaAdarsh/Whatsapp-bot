@@ -37,7 +37,29 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="Open Notification Access Settings" />
+            android:text="1. Open Notification Access Settings" />
+
+        <Button
+            android:id="@+id/btnOpenAppInfo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="2. Open App Info (Allow Restricted Settings)" />
+
+        <Button
+            android:id="@+id/btnBatterySettings"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="3. Set Battery to Unrestricted" />
+
+        <TextView
+            android:id="@+id/txtRestrictedHint"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="Android 13-15 tip: If 'App was denied access' appears, tap (1) once, then tap (2) -> top-right 3 dots -> Allow restricted settings -> return to (1) &amp; enable + tick Silent."
+            android:textSize="12sp" />
 
         <TextView
             android:layout_width="match_parent"
