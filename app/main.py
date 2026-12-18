@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 
 from app.agent.orchestrator import SessionAccessError, SessionNotFoundError
 from app.api.admin_routes import admin_router
-from app.api.bridge_routes import bridge_router
+from app.api.bridge_routes import BridgeProcessingError, bridge_router
 from app.api.productivity_routes import productivity_router
 from app.api.routes import router
 from app.config import Settings, get_settings
@@ -25,10 +25,38 @@ from app.voice.tts_base import TTSProviderError
 logger = get_logger(__name__)
 
 
+def _validate_startup_config(settings: Settings) -> None:
+    """Log non-secret warnings/errors for missing critical runtime configuration."""
+    missing: list[str] = []
+    if not settings.agent_api_token.get_secret_value().strip():
+        missing.append("AGENT_API_TOKEN")
+    if settings.llm_provider.strip().lower() == "sarvam" and not (
+        settings.sarvam_api_key.get_secret_value().strip()
+        or settings.llm_api_key.get_secret_value().strip()
+    ):
+        missing.append("SARVAM_API_KEY")
+    elif settings.llm_provider.strip().lower() == "openai_compatible" and not settings.llm_api_key.get_secret_value().strip():
+        missing.append("LLM_API_KEY")
+    if not settings.database_url.strip():
+        missing.append("DATABASE_URL")
+
+    if missing and settings.app_env.lower() != "test":
+        logger.error(
+            "Missing critical startup configuration",
+            extra={"extra_fields": {"missing_keys": missing, "env": settings.app_env}},
+        )
+    if settings.app_env.lower() == "production" and not settings.enable_bridge_auto_reply:
+        logger.warning(
+            "Bridge auto-reply is disabled in production configuration",
+            extra={"extra_fields": {"enable_bridge_auto_reply": False}},
+        )
+
+
 def create_app(settings_override: Settings | None = None) -> FastAPI:
     """Create and configure the FastAPI application."""
     settings = settings_override or get_settings()
     configure_logging(settings.log_level)
+    _validate_startup_config(settings)
 
     engine = create_db_engine(settings.database_url)
     session_factory = create_session_factory(engine)
@@ -77,6 +105,25 @@ def create_app(settings_override: Settings | None = None) -> FastAPI:
     @app.exception_handler(TTSProviderError)
     async def tts_error_handler(_request: Request, exc: TTSProviderError) -> JSONResponse:
         return JSONResponse(status_code=status.HTTP_502_BAD_GATEWAY, content={"detail": str(exc)})
+
+    @app.exception_handler(BridgeProcessingError)
+    async def bridge_processing_error_handler(
+        _request: Request, exc: BridgeProcessingError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "status": "failed",
+                "trace_id": exc.trace_id,
+                "processing_stage": exc.processing_stage,
+                "reply_decision": {
+                    "status": "failed",
+                    "reason_code": exc.reason_code.value,
+                    "detail": exc.detail,
+                },
+                "detail": exc.detail,
+            },
+        )
 
     @app.exception_handler(LLMProviderError)
     async def llm_error_handler(_request: Request, exc: LLMProviderError) -> JSONResponse:

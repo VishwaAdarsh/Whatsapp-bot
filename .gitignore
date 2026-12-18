@@ -23,6 +23,7 @@ venv/
 # Android
 android/local.properties
 android/.gradle/
+android/.kotlin/
 android/build/
 android/app/build/
 tmp_voice/

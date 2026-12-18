@@ -18,10 +18,11 @@ import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
 import com.personalai.whatsappbridge.R
 import com.personalai.whatsappbridge.config.BridgeConfig
+import com.personalai.whatsappbridge.diagnostics.BridgeDiagnosticsFormatter
+import com.personalai.whatsappbridge.diagnostics.BridgeDiagnosticsStore
 import com.personalai.whatsappbridge.network.BridgeApiClient
 import com.personalai.whatsappbridge.security.DeviceCredentialStore
 import com.personalai.whatsappbridge.service.WhatsAppNotificationListenerService
-import com.personalai.whatsappbridge.worker.EventDeliveryWorker
 import java.util.concurrent.Executors
 
 /**
@@ -31,6 +32,7 @@ import java.util.concurrent.Executors
 class MainActivity : AppCompatActivity() {
 
     private lateinit var store: DeviceCredentialStore
+    private lateinit var diagStore: BridgeDiagnosticsStore
     private val apiClient = BridgeApiClient()
     private val executor = Executors.newSingleThreadExecutor()
 
@@ -51,6 +53,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         store = DeviceCredentialStore(applicationContext)
+        diagStore = BridgeDiagnosticsStore(applicationContext)
 
         txtListenerStatus = findViewById(R.id.txtListenerStatus)
         txtPairingStatus = findViewById(R.id.txtPairingStatus)
@@ -106,10 +109,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        val filter = IntentFilter().apply {
+            addAction(BridgeConfig.ACTION_LISTENER_STATE_CHANGED)
+            addAction(BridgeConfig.ACTION_DIAGNOSTICS_CHANGED)
+        }
         ContextCompat.registerReceiver(
             this,
             listenerReceiver,
-            IntentFilter(BridgeConfig.ACTION_LISTENER_STATE_CHANGED),
+            filter,
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
@@ -142,6 +149,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val creds = store.loadCredentials()
+        diagStore.updatePairingState(creds != null)
         if (creds != null) {
             edtBackendUrl.setText(creds.baseUrl)
             txtPairingStatus.text = "Device paired: ${creds.deviceId}"
@@ -150,7 +158,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         switchPauseBridge.isChecked = store.isPaused()
-        txtDiagnostics.text = "OS: Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})\n${EventDeliveryWorker.lastActivitySummary}"
+        val snap = diagStore.load().copy(
+            listenerConnected = connected,
+            devicePaired = creds != null
+        )
+        txtDiagnostics.text = "OS: Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})\n" +
+            BridgeDiagnosticsFormatter.formatSnapshot(snap)
     }
 
     private fun performPairing() {
@@ -178,9 +191,10 @@ class MainActivity : AppCompatActivity() {
                 val creds = result.data
                 if (result.ok && creds != null) {
                     store.saveCredentials(creds)
+                    diagStore.updatePairingState(true)
+                    diagStore.updateBackendHealth(reachable = true, databaseConnected = true)
                     edtPairingCode.setText("")
                     refreshUiState()
-                    txtDiagnostics.text = "Paired successfully. Credentials stored in Android Keystore."
                 } else {
                     txtDiagnostics.text = "Pairing failed: ${result.error}"
                 }
@@ -197,11 +211,22 @@ class MainActivity : AppCompatActivity() {
         txtDiagnostics.text = "Checking backend connection..."
         executor.execute {
             val res = apiClient.getStatus(creds)
+            if (res.ok && res.data != null) {
+                diagStore.updateBackendHealth(
+                    reachable = true,
+                    databaseConnected = res.data.optBoolean("database_connected", true)
+                )
+            } else {
+                diagStore.updateBackendHealth(reachable = res.code != 0, databaseConnected = null)
+            }
             runOnUiThread {
-                txtDiagnostics.text = if (res.ok) {
-                    "Backend connected. Active=${res.data?.optBoolean("is_active")}, Paused=${res.data?.optBoolean("is_paused")}"
+                refreshUiState()
+                if (!res.ok) {
+                    txtDiagnostics.text = "${txtDiagnostics.text}\nConnection check failed: ${res.error}"
                 } else {
-                    "Connection check failed: ${res.error}"
+                    val autoReplyOn = res.data?.optBoolean("enable_bridge_auto_reply", false)
+                    val agentPaused = res.data?.optBoolean("agent_paused", false)
+                    txtDiagnostics.text = "${txtDiagnostics.text}\nBackend AutoReply=$autoReplyOn | AgentPaused=$agentPaused"
                 }
             }
         }

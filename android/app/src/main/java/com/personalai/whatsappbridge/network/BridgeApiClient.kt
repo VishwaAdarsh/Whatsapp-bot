@@ -113,11 +113,13 @@ class BridgeApiClient {
         creds: DeviceCredentials,
         replyId: String,
         status: String,
-        failureReason: String?
+        failureReason: String?,
+        traceId: String? = null
     ): ApiResult<JSONObject> {
         val body = JSONObject().apply {
             put("status", status)
             if (failureReason != null) put("failure_reason", failureReason)
+            if (!traceId.isNullOrEmpty()) put("trace_id", traceId)
         }
         val req = authenticatedRequest(creds, "/api/v1/bridge/replies/$replyId/outcome")
             .post(body.toString().toRequestBody(jsonMediaType))
@@ -153,10 +155,20 @@ class BridgeApiClient {
         return try {
             client.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) {
-                    return ApiResult(false, resp.code, error = "HTTP ${resp.code}")
+                val parsed = try {
+                    if (raw.startsWith("{")) JSONObject(raw) else null
+                } catch (_: Exception) {
+                    null
                 }
-                ApiResult(true, resp.code, data = if (raw.isNotEmpty()) JSONObject(raw) else JSONObject())
+                if (!resp.isSuccessful) {
+                    return ApiResult(
+                        ok = false,
+                        code = resp.code,
+                        data = parsed,
+                        error = parsed?.optString("detail")?.ifEmpty { "HTTP ${resp.code}" } ?: "HTTP ${resp.code}"
+                    )
+                }
+                ApiResult(true, resp.code, data = parsed ?: JSONObject())
             }
         } catch (exc: Exception) {
             ApiResult(false, 0, error = "Network error: ${exc.javaClass.simpleName}")

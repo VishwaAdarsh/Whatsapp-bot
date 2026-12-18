@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import random
+import time
 from typing import Any
 
+import httpx
 from sarvamai import SarvamAI
 
 from app.llm.base import (
+    LLMErrorCategory,
     LLMMessage,
     LLMProvider,
     LLMProviderError,
@@ -14,23 +18,29 @@ from app.llm.base import (
     LLMToolCall,
     ToolDefinition,
 )
+from app.observability import metrics
 
 
 class SarvamAIProvider(LLMProvider):
-    """Adapter for Sarvam AI Chat Completions (e.g., sarvam-105b)."""
+    """Adapter for Sarvam AI Chat Completions (e.g., sarvam-105b) with retries & classification."""
 
     def __init__(
         self,
         api_key: str,
         model: str = "sarvam-105b",
         timeout_seconds: float = 30.0,
+        max_retries: int = 2,
     ) -> None:
         if not api_key.strip():
             raise LLMProviderError(
-                "SARVAM_API_KEY is not configured. Set SARVAM_API_KEY in your environment or .env file."
+                "SARVAM_API_KEY is not configured. Set SARVAM_API_KEY in your environment or .env file.",
+                error_category=LLMErrorCategory.PROVIDER_ERROR,
+                retryable=False,
+                status_code=502,
             )
         self.provider_name = "sarvam"
         self.model_name = model
+        self._max_retries = max_retries
         self._client = SarvamAI(
             api_subscription_key=api_key,
             timeout=timeout_seconds,
@@ -56,17 +66,80 @@ class SarvamAIProvider(LLMProvider):
             kwargs["tools"] = [self._to_api_tool(t) for t in tools]
             kwargs["tool_choice"] = "auto"
 
-        try:
-            response = self._client.chat.completions(**kwargs)
-        except Exception as exc:
-            raise LLMProviderError(f"Sarvam AI request failed: {exc.__class__.__name__}") from exc
+        t0 = time.perf_counter()
+        response: Any = None
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            try:
+                response = self._client.chat.completions(**kwargs)
+                break
+            except (httpx.TimeoutException, TimeoutError) as exc:
+                last_exc = exc
+                if attempt >= self._max_retries:
+                    metrics.inc("ai_provider_errors_total", provider="sarvam", reason_code="AI_PROVIDER_TIMEOUT")
+                    raise LLMProviderError(
+                        "Sarvam AI request timed out.",
+                        error_category=LLMErrorCategory.TIMEOUT,
+                        retryable=True,
+                        status_code=504,
+                    ) from exc
+                self._backoff_sleep(attempt)
+            except httpx.TransportError as exc:
+                last_exc = exc
+                if attempt >= self._max_retries:
+                    metrics.inc("ai_provider_errors_total", provider="sarvam", reason_code="AI_PROVIDER_ERROR")
+                    raise LLMProviderError(
+                        f"Sarvam AI network transport failed: {exc.__class__.__name__}",
+                        error_category=LLMErrorCategory.PROVIDER_ERROR,
+                        retryable=True,
+                        status_code=503,
+                    ) from exc
+                self._backoff_sleep(attempt)
+            except Exception as exc:
+                last_exc = exc
+                status_val = getattr(exc, "status_code", None)
+                is_transient = status_val in (429, 500, 502, 503, 504)
+                if is_transient and attempt < self._max_retries:
+                    self._backoff_sleep(attempt)
+                    continue
+                metrics.inc("ai_provider_errors_total", provider="sarvam", reason_code="AI_PROVIDER_ERROR")
+                raise LLMProviderError(
+                    f"Sarvam AI request failed: {exc.__class__.__name__}",
+                    error_category=LLMErrorCategory.PROVIDER_ERROR,
+                    retryable=bool(is_transient),
+                    status_code=503 if is_transient else 502,
+                ) from exc
+
+        metrics.observe_duration("ai_generation_duration_seconds", time.perf_counter() - t0, provider="sarvam")
+        if response is None:
+            metrics.inc("ai_provider_errors_total", provider="sarvam", reason_code="AI_PROVIDER_ERROR")
+            raise LLMProviderError(
+                f"Sarvam AI failed after retries: {last_exc.__class__.__name__ if last_exc else 'unknown'}",
+                error_category=LLMErrorCategory.PROVIDER_ERROR,
+                retryable=True,
+                status_code=503,
+            )
 
         choices = getattr(response, "choices", None)
         if not choices:
-            raise LLMProviderError("Sarvam AI returned no choices.")
+            metrics.inc("ai_provider_errors_total", provider="sarvam", reason_code="AI_RESPONSE_INVALID")
+            raise LLMProviderError(
+                "Sarvam AI returned no choices.",
+                error_category=LLMErrorCategory.INVALID_RESPONSE,
+                retryable=False,
+                status_code=502,
+            )
 
         choice = choices[0]
-        msg = choice.message
+        msg = getattr(choice, "message", None)
+        if msg is None:
+            metrics.inc("ai_provider_errors_total", provider="sarvam", reason_code="AI_RESPONSE_INVALID")
+            raise LLMProviderError(
+                "Sarvam AI response choice lacked a message object.",
+                error_category=LLMErrorCategory.INVALID_RESPONSE,
+                retryable=False,
+                status_code=502,
+            )
         parsed_calls: list[LLMToolCall] = []
         raw_tool_calls = getattr(msg, "tool_calls", None) or []
         for tc in raw_tool_calls:
@@ -87,6 +160,12 @@ class SarvamAIProvider(LLMProvider):
             provider=self.provider_name,
             finish_reason=getattr(choice, "finish_reason", None) or "stop",
         )
+
+    @staticmethod
+    def _backoff_sleep(attempt: int) -> None:
+        base = 0.4 * (2**attempt)
+        jitter = random.uniform(0.0, 0.25)
+        time.sleep(base + jitter)
 
     @staticmethod
     def _to_api_message(msg: LLMMessage) -> dict[str, Any]:

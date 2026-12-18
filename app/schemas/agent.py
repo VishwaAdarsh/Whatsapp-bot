@@ -42,6 +42,7 @@ class AgentResponse(BaseModel):
     contact_resolution: ContactResolutionResult | None = None
     retrieved_memory_count: int = 0
     proactive_suggestion: str | None = None
+    ai_empty_reply: bool = False
 
 
 class SessionOut(BaseModel):

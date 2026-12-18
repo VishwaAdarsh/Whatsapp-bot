@@ -13,6 +13,7 @@ from app.intelligence.contact_resolver import ContactResolver
 from app.intelligence.memory_service import MemoryService
 from app.llm.base import LLMMessage, LLMProvider, LLMProviderError
 from app.logging_config import get_logger
+from app.observability import mask_identifier
 from app.productivity.nl_handler import NLProductivityOutcome, ProductivityNLHandler
 from app.schemas.agent import AgentResponse, NormalizedInput, ToolCallRecord
 from app.schemas.intelligence import (
@@ -303,8 +304,15 @@ class AgentOrchestrator:
                         )
                     )
 
+        trace_id = (payload.metadata or {}).get("trace_id")
+        suppress_empty_fallback = bool((payload.metadata or {}).get("suppress_empty_fallback"))
+        ai_empty_reply = False
+
         if not (final_reply or "").strip():
-            if is_untrusted_external:
+            ai_empty_reply = True
+            if suppress_empty_fallback:
+                final_reply = ""
+            elif is_untrusted_external:
                 is_first_turn = not any(m.role == "assistant" for m in history)
                 if is_first_turn:
                     final_reply = (
@@ -331,12 +339,15 @@ class AgentOrchestrator:
             )
 
         # 8. Persistence & short-term working state
-        assistant_msg = self._repo.add_message(
-            session_id=session.id,
-            role="assistant",
-            content=final_reply,
-            metadata_json={"model": used_model, "provider": used_provider},
-        )
+        assistant_msg_id = user_msg.id
+        if (final_reply or "").strip():
+            assistant_msg = self._repo.add_message(
+                session_id=session.id,
+                role="assistant",
+                content=final_reply,
+                metadata_json={"model": used_model, "provider": used_provider, "trace_id": trace_id},
+            )
+            assistant_msg_id = assistant_msg.id
 
         proactive_suggestion = self._derive_proactive_suggestion(
             classification=classification,
@@ -373,24 +384,29 @@ class AgentOrchestrator:
 
         self._repo.record_audit(
             event_type="agent_turn",
-            status="success",
+            status="empty_ai_reply" if ai_empty_reply else "success",
             session_id=session.id,
             detail_json={
+                "trace_id": trace_id,
                 "channel": payload.channel,
                 "intent": classification.intent.value if classification else None,
                 "memory_outcome": memory_outcome,
                 "retrieved_memories": len(retrieved_memories),
                 "tool_call_count": len(executed_tools),
                 "model": used_model,
+                "ai_empty_reply": ai_empty_reply,
             },
         )
         logger.info(
             "Agent turn completed",
             extra={
                 "extra_fields": {
+                    "trace_id": trace_id,
                     "session_id": session.id,
                     "channel": payload.channel,
+                    "conversation_ref": mask_identifier(payload.external_user_id),
                     "tool_call_count": len(executed_tools),
+                    "ai_empty_reply": ai_empty_reply,
                 }
             },
         )
@@ -398,7 +414,7 @@ class AgentOrchestrator:
         # 9. Structured response generation
         return AgentResponse(
             session_id=session.id,
-            message_id=assistant_msg.id,
+            message_id=assistant_msg_id,
             reply=final_reply,
             model=used_model,
             provider=used_provider,
@@ -407,6 +423,7 @@ class AgentOrchestrator:
             contact_resolution=contact_resolution,
             retrieved_memory_count=len(retrieved_memories),
             proactive_suggestion=proactive_suggestion,
+            ai_empty_reply=ai_empty_reply,
         )
 
     @staticmethod

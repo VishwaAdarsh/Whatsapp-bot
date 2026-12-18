@@ -11,15 +11,93 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import com.personalai.whatsappbridge.config.BridgeConfig
+import com.personalai.whatsappbridge.diagnostics.BridgeDiagnosticsFormatter
+import com.personalai.whatsappbridge.diagnostics.BridgeDiagnosticsStore
 import com.personalai.whatsappbridge.model.DeviceCredentials
+import com.personalai.whatsappbridge.network.ApiResult
 import com.personalai.whatsappbridge.network.BridgeApiClient
 import com.personalai.whatsappbridge.reply.RemoteInputReplyExecutor
 import com.personalai.whatsappbridge.security.DeviceCredentialStore
+import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
+enum class DeliveryOutcome { DONE, RETRY, FAILED }
+
+data class ParsedBackendAck(
+    val outcome: DeliveryOutcome,
+    val httpCode: Int,
+    val backendReachable: Boolean,
+    val traceId: String,
+    val eventStatus: String,
+    val decisionStatus: String,
+    val reasonCode: String,
+    val replyId: String,
+    val replyText: String,
+    val conversationId: String
+)
+
 /**
- * Persistent WorkManager delivery worker that retries temporary network failures
- * using exponential backoff and idempotent event_id keys.
+ * Pure JVM-testable evaluation logic for backend acknowledgements, error bodies, and retry decisions.
+ */
+object EventDeliveryEvaluator {
+    private fun optNonNull(obj: JSONObject?, key: String): String {
+        if (obj == null || obj.isNull(key)) return ""
+        return obj.optString(key).orEmpty()
+    }
+
+    fun evaluateResponse(res: ApiResult<JSONObject>): ParsedBackendAck {
+        val data = res.data
+        val decisionObj = data?.optJSONObject("reply_decision")
+        val traceId = optNonNull(data, "trace_id")
+        val evtStatus = optNonNull(data, "status").ifEmpty { if (res.ok) "ok" else "failed" }
+        val decisionStatus = optNonNull(decisionObj, "status").ifEmpty {
+            if (res.ok) {
+                if (optNonNull(data, "pending_reply_id").isNotEmpty()) "queued" else "skipped"
+            } else {
+                "failed"
+            }
+        }
+        val reasonCode = optNonNull(decisionObj, "reason_code").ifEmpty {
+            if (res.ok) "UNKNOWN" else (res.error ?: "HTTP_${res.code}")
+        }
+        val outcome = when {
+            res.ok -> DeliveryOutcome.DONE
+            res.code == 0 || res.code == 429 || res.code >= 500 -> DeliveryOutcome.RETRY
+            else -> DeliveryOutcome.FAILED
+        }
+        return ParsedBackendAck(
+            outcome = outcome,
+            httpCode = res.code,
+            backendReachable = res.code != 0,
+            traceId = traceId,
+            eventStatus = evtStatus,
+            decisionStatus = decisionStatus.uppercase(),
+            reasonCode = reasonCode,
+            replyId = optNonNull(data, "pending_reply_id"),
+            replyText = optNonNull(data, "pending_reply_text"),
+            conversationId = optNonNull(data, "conversation_identifier")
+        )
+    }
+
+    fun classifyAttempt(outcome: DeliveryOutcome, runAttemptCount: Int, maxAttempts: Int = BridgeConfig.MAX_DELIVERY_ATTEMPTS): Pair<DeliveryOutcome, String> {
+        return when (outcome) {
+            DeliveryOutcome.DONE -> DeliveryOutcome.DONE to "DONE"
+            DeliveryOutcome.RETRY -> {
+                if (runAttemptCount + 1 >= maxAttempts) {
+                    DeliveryOutcome.FAILED to "FAILED_MAX_ATTEMPTS ($maxAttempts)"
+                } else {
+                    DeliveryOutcome.RETRY to "RETRY_SCHEDULED (attempt ${runAttemptCount + 1}/$maxAttempts)"
+                }
+            }
+            DeliveryOutcome.FAILED -> DeliveryOutcome.FAILED to "FAILED_PERMANENT"
+        }
+    }
+}
+
+/**
+ * Persistent WorkManager delivery worker that retries temporary network / 429 / 5xx failures
+ * with bounded exponential backoff, idempotent event_id keys, and persistent diagnostics.
  */
 class EventDeliveryWorker(
     appContext: Context,
@@ -29,20 +107,25 @@ class EventDeliveryWorker(
     override fun doWork(): Result {
         val eventJson = inputData.getString(KEY_EVENT_JSON) ?: return Result.failure()
         val store = DeviceCredentialStore(applicationContext)
+        val diagStore = BridgeDiagnosticsStore(applicationContext)
         if (store.isPaused()) {
+            diagStore.updateWorkerStatus("Skipped (Bridge paused)")
             return Result.success()
         }
-        val creds = store.loadCredentials() ?: return Result.retry()
+        val creds = store.loadCredentials() ?: run {
+            diagStore.updateWorkerStatus("Retry pending pairing")
+            return Result.retry()
+        }
 
-        val outcome = deliverNow(applicationContext, creds, eventJson)
-        return when (outcome) {
+        val rawOutcome = deliverNow(applicationContext, creds, eventJson, fromWorker = true)
+        val (boundedOutcome, workerLabel) = EventDeliveryEvaluator.classifyAttempt(rawOutcome, runAttemptCount)
+        diagStore.updateWorkerStatus(workerLabel)
+        return when (boundedOutcome) {
             DeliveryOutcome.DONE -> Result.success()
             DeliveryOutcome.RETRY -> Result.retry()
             DeliveryOutcome.FAILED -> Result.failure()
         }
     }
-
-    enum class DeliveryOutcome { DONE, RETRY, FAILED }
 
     companion object {
         private const val KEY_EVENT_JSON = "event_json"
@@ -51,55 +134,94 @@ class EventDeliveryWorker(
         var lastActivitySummary: String = "No events processed in this session yet."
             private set
 
-        private fun optNonNull(obj: org.json.JSONObject?, key: String): String {
-            if (obj == null || obj.isNull(key)) return ""
-            return obj.optString(key).orEmpty()
-        }
-
-        fun deliverNow(context: Context, creds: DeviceCredentials, eventJson: String): DeliveryOutcome {
+        fun deliverNow(
+            context: Context,
+            creds: DeviceCredentials,
+            eventJson: String,
+            fromWorker: Boolean = false
+        ): DeliveryOutcome {
+            val diag = BridgeDiagnosticsStore(context)
             val client = BridgeApiClient()
             val response = client.sendEvent(creds, eventJson)
+            val ack = EventDeliveryEvaluator.evaluateResponse(response)
+
+            diag.recordEventDelivery(
+                httpCode = ack.httpCode,
+                backendReachable = ack.backendReachable,
+                traceId = ack.traceId,
+                decision = ack.decisionStatus,
+                reasonCode = ack.reasonCode
+            )
             if (response.ok) {
-                val data = response.data
-                val evtStatus = optNonNull(data, "status").ifEmpty { "ok" }
-                val replyId = optNonNull(data, "pending_reply_id")
-                val replyText = optNonNull(data, "pending_reply_text")
-                val convId = optNonNull(data, "conversation_identifier")
-                if (replyId.isNotEmpty() && replyText.isNotEmpty() && convId.isNotEmpty()) {
-                    val dispatchStatus = executeAndReport(context, client, creds, replyId, convId, replyText)
-                    lastActivitySummary = "Event: $evtStatus | Reply: $dispatchStatus"
+                diag.updateBackendHealth(reachable = true, databaseConnected = true)
+            } else if (ack.reasonCode == "DATABASE_READ_FAILED" || ack.reasonCode == "DATABASE_WRITE_FAILED") {
+                diag.updateBackendHealth(reachable = true, databaseConnected = false)
+            }
+
+            if (response.ok) {
+                if (ack.replyId.isNotEmpty() && ack.replyText.isNotEmpty() && ack.conversationId.isNotEmpty()) {
+                    val dispatchStatus = executeAndReport(
+                        context = context,
+                        client = client,
+                        creds = creds,
+                        diag = diag,
+                        replyId = ack.replyId,
+                        convId = ack.conversationId,
+                        replyText = ack.replyText,
+                        traceId = ack.traceId
+                    )
+                    lastActivitySummary = "Event: ${ack.eventStatus} | Decision: ${ack.reasonCode} | Reply: $dispatchStatus"
                 } else {
-                    lastActivitySummary = "Event: $evtStatus | No auto-reply queued"
+                    lastActivitySummary = "Event: ${ack.eventStatus} | Decision: ${ack.decisionStatus} (${ack.reasonCode})"
                 }
-                drainPendingReplies(context, client, creds, excludeReplyId = replyId)
+                if (!fromWorker) {
+                    diag.updateWorkerStatus("Direct delivery OK")
+                }
+                drainPendingReplies(context, client, creds, diag, excludeReplyId = ack.replyId)
                 return DeliveryOutcome.DONE
             }
-            lastActivitySummary = "Backend delivery failed (HTTP ${response.code}): ${response.error ?: "error"}"
-            return if (response.code == 0 || response.code >= 500) {
-                DeliveryOutcome.RETRY
-            } else {
-                DeliveryOutcome.FAILED
-            }
+
+            lastActivitySummary = "Backend delivery failed (HTTP ${ack.httpCode}): ${ack.reasonCode}"
+            return ack.outcome
         }
 
         private fun executeAndReport(
             context: Context,
             client: BridgeApiClient,
             creds: DeviceCredentials,
+            diag: BridgeDiagnosticsStore,
             replyId: String,
             convId: String,
-            replyText: String
+            replyText: String,
+            traceId: String
         ): String {
+            val persistedHandled = diag.getHandledReplyStatus(replyId)
+            if (persistedHandled != null || RemoteInputReplyExecutor.wasReplyAlreadyAttempted(replyId)) {
+                return persistedHandled ?: "accepted"
+            }
+
             val dispatch = RemoteInputReplyExecutor.executeReply(
                 context = context,
                 conversationIdentifier = convId,
-                replyText = replyText
+                replyText = replyText,
+                replyId = replyId
+            )
+            diag.markReplyIdHandled(replyId, dispatch.status)
+            val reason = when (dispatch.status) {
+                "accepted" -> "REPLY_DISPATCHED"
+                else -> "REPLY_EXECUTION_FAILED"
+            }
+            diag.recordReplyDispatch(
+                dispatchStatus = dispatch.status,
+                actionState = dispatch.actionState,
+                reasonCode = dispatch.failureReason?.let { "$reason ($it)" } ?: reason
             )
             client.reportReplyOutcome(
                 creds = creds,
                 replyId = replyId,
                 status = dispatch.status,
-                failureReason = dispatch.failureReason
+                failureReason = dispatch.failureReason,
+                traceId = traceId.ifEmpty { null }
             )
             return dispatch.status
         }
@@ -108,6 +230,7 @@ class EventDeliveryWorker(
             context: Context,
             client: BridgeApiClient,
             creds: DeviceCredentials,
+            diag: BridgeDiagnosticsStore,
             excludeReplyId: String
         ) {
             val pending = client.fetchPendingReplies(creds)
@@ -117,14 +240,16 @@ class EventDeliveryWorker(
                 val rid = item.optString("reply_id").orEmpty()
                 val conv = item.optString("conversation_identifier").orEmpty()
                 val text = item.optString("reply_text").orEmpty()
+                val tr = item.optString("trace_id").orEmpty()
                 if (rid.isEmpty() || rid == excludeReplyId || conv.isEmpty() || text.isEmpty()) continue
                 if (RemoteInputReplyExecutor.hasActiveReplyTarget(conv)) {
-                    executeAndReport(context, client, creds, rid, conv, text)
+                    executeAndReport(context, client, creds, diag, rid, conv, text, tr)
                 }
             }
         }
 
         fun enqueue(context: Context, eventId: String, eventJson: String) {
+            BridgeDiagnosticsStore(context).updateWorkerStatus("Queued in WorkManager")
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
                 .build()

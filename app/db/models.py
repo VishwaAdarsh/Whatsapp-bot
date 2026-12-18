@@ -130,7 +130,14 @@ class ProcessedEventModel(Base):
     session_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True
     )
+    trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    processing_stage: Mapped[str | None] = mapped_column(String(48), nullable=True)
+    decision_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    decision_reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
+    updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, default=_utcnow, onupdate=_utcnow
+    )
 
 
 class ReplyInstructionModel(Base):
@@ -145,9 +152,11 @@ class ReplyInstructionModel(Base):
     session_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True
     )
+    trace_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    event_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     conversation_identifier: Mapped[str] = mapped_column(String(255), nullable=False)
     reply_text: Mapped[str] = mapped_column(Text, nullable=False)
-    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="AVAILABLE")
     failure_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(

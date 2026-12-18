@@ -6,7 +6,7 @@ import hashlib
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import desc, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from app.db.models import (
@@ -16,6 +16,85 @@ from app.db.models import (
     ReplyInstructionModel,
     SessionModel,
 )
+from app.schemas.bridge import ReplyInstructionLifecycle
+
+_DELIVERABLE_REPLY_STATES = (
+    "pending",
+    ReplyInstructionLifecycle.CREATED.value,
+    ReplyInstructionLifecycle.AVAILABLE.value,
+)
+
+_TERMINAL_REPLY_STATES = frozenset(
+    {
+        ReplyInstructionLifecycle.DISPATCHED.value,
+        ReplyInstructionLifecycle.EXPIRED.value,
+        ReplyInstructionLifecycle.CANCELLED.value,
+    }
+)
+
+_OUTCOME_STATUS_MAP: dict[str, str] = {
+    "accepted": ReplyInstructionLifecycle.DISPATCHED.value,
+    "dispatched": ReplyInstructionLifecycle.DISPATCHED.value,
+    "dispatching": ReplyInstructionLifecycle.DISPATCHING.value,
+    "dispatch_attempted": ReplyInstructionLifecycle.DISPATCHING.value,
+    "expired": ReplyInstructionLifecycle.EXPIRED.value,
+    "failed": ReplyInstructionLifecycle.FAILED.value,
+    "cancelled": ReplyInstructionLifecycle.CANCELLED.value,
+}
+
+_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "pending": frozenset(
+        {
+            ReplyInstructionLifecycle.AVAILABLE.value,
+            ReplyInstructionLifecycle.DISPATCHING.value,
+            ReplyInstructionLifecycle.DISPATCHED.value,
+            ReplyInstructionLifecycle.EXPIRED.value,
+            ReplyInstructionLifecycle.FAILED.value,
+            ReplyInstructionLifecycle.CANCELLED.value,
+        }
+    ),
+    ReplyInstructionLifecycle.CREATED.value: frozenset(
+        {
+            ReplyInstructionLifecycle.AVAILABLE.value,
+            ReplyInstructionLifecycle.DISPATCHING.value,
+            ReplyInstructionLifecycle.DISPATCHED.value,
+            ReplyInstructionLifecycle.EXPIRED.value,
+            ReplyInstructionLifecycle.FAILED.value,
+            ReplyInstructionLifecycle.CANCELLED.value,
+        }
+    ),
+    ReplyInstructionLifecycle.AVAILABLE.value: frozenset(
+        {
+            ReplyInstructionLifecycle.DISPATCHING.value,
+            ReplyInstructionLifecycle.DISPATCHED.value,
+            ReplyInstructionLifecycle.EXPIRED.value,
+            ReplyInstructionLifecycle.FAILED.value,
+            ReplyInstructionLifecycle.CANCELLED.value,
+        }
+    ),
+    ReplyInstructionLifecycle.DISPATCHING.value: frozenset(
+        {
+            ReplyInstructionLifecycle.DISPATCHED.value,
+            ReplyInstructionLifecycle.EXPIRED.value,
+            ReplyInstructionLifecycle.FAILED.value,
+            ReplyInstructionLifecycle.CANCELLED.value,
+            ReplyInstructionLifecycle.AVAILABLE.value,
+        }
+    ),
+    ReplyInstructionLifecycle.FAILED.value: frozenset(
+        {
+            ReplyInstructionLifecycle.AVAILABLE.value,
+            ReplyInstructionLifecycle.DISPATCHING.value,
+            ReplyInstructionLifecycle.DISPATCHED.value,
+            ReplyInstructionLifecycle.EXPIRED.value,
+            ReplyInstructionLifecycle.CANCELLED.value,
+        }
+    ),
+}
+
+
+class ReplyStateTransitionError(ValueError):
+    """Raised when an invalid reply instruction lifecycle transition is attempted."""
 
 
 def _utcnow() -> datetime:
@@ -127,6 +206,10 @@ class BridgeRepository:
         event_type: str,
         status: str,
         session_id: str | None = None,
+        trace_id: str | None = None,
+        processing_stage: str | None = None,
+        decision_status: str | None = None,
+        decision_reason_code: str | None = None,
     ) -> ProcessedEventModel:
         entry = ProcessedEventModel(
             idempotency_key=idempotency_key,
@@ -134,11 +217,101 @@ class BridgeRepository:
             event_type=event_type,
             status=status,
             session_id=session_id,
+            trace_id=trace_id,
+            processing_stage=processing_stage,
+            decision_status=decision_status,
+            decision_reason_code=decision_reason_code,
+            updated_at=_utcnow(),
         )
         self._db.add(entry)
         self._db.commit()
         self._db.refresh(entry)
         return entry
+
+    def record_event_and_optional_reply(
+        self,
+        *,
+        idempotency_key: str,
+        device_id: str,
+        event_id: str,
+        event_type: str,
+        status: str,
+        session_id: str | None,
+        trace_id: str,
+        processing_stage: str,
+        decision_status: str,
+        decision_reason_code: str,
+        reply_conversation_identifier: str | None = None,
+        reply_text: str | None = None,
+    ) -> tuple[ProcessedEventModel, ReplyInstructionModel | None]:
+        """Atomically persist ProcessedEventModel and optional ReplyInstructionModel in one commit."""
+        now = _utcnow()
+        evt_entry = ProcessedEventModel(
+            idempotency_key=idempotency_key,
+            device_id=device_id,
+            event_type=event_type,
+            status=status,
+            session_id=session_id,
+            trace_id=trace_id,
+            processing_stage=processing_stage,
+            decision_status=decision_status,
+            decision_reason_code=decision_reason_code,
+            updated_at=now,
+        )
+        self._db.add(evt_entry)
+
+        reply_row: ReplyInstructionModel | None = None
+        if reply_conversation_identifier and reply_text:
+            reply_row = ReplyInstructionModel(
+                device_id=device_id,
+                session_id=session_id,
+                trace_id=trace_id,
+                event_id=event_id,
+                conversation_identifier=reply_conversation_identifier,
+                reply_text=reply_text[:2000],
+                status=ReplyInstructionLifecycle.AVAILABLE.value,
+            )
+            self._db.add(reply_row)
+
+        self._db.commit()
+        self._db.refresh(evt_entry)
+        if reply_row is not None:
+            self._db.refresh(reply_row)
+        return evt_entry, reply_row
+
+    def find_recoverable_reply_for_event(
+        self,
+        device_id: str,
+        event_id: str,
+        session_id: str | None = None,
+    ) -> ReplyInstructionModel | None:
+        """Find an unexecuted deliverable reply instruction on duplicate event retry."""
+        by_event = self._db.scalars(
+            select(ReplyInstructionModel)
+            .where(
+                ReplyInstructionModel.device_id == device_id,
+                ReplyInstructionModel.event_id == event_id,
+                ReplyInstructionModel.status.in_(_DELIVERABLE_REPLY_STATES),
+            )
+            .order_by(desc(ReplyInstructionModel.created_at))
+            .limit(1)
+        ).first()
+        if by_event is not None:
+            return by_event
+        if not session_id:
+            return None
+        cutoff = _utcnow() - timedelta(minutes=15)
+        return self._db.scalars(
+            select(ReplyInstructionModel)
+            .where(
+                ReplyInstructionModel.device_id == device_id,
+                ReplyInstructionModel.session_id == session_id,
+                ReplyInstructionModel.status.in_(_DELIVERABLE_REPLY_STATES),
+                ReplyInstructionModel.created_at >= cutoff,
+            )
+            .order_by(desc(ReplyInstructionModel.created_at))
+            .limit(1)
+        ).first()
 
     def find_latest_session_for_conversation(
         self, channel: str, conversation_identifier: str
@@ -159,12 +332,20 @@ class BridgeRepository:
             select(ReplyInstructionModel)
             .where(
                 ReplyInstructionModel.device_id == device_id,
-                ReplyInstructionModel.status == "pending",
+                ReplyInstructionModel.status.in_(_DELIVERABLE_REPLY_STATES),
             )
             .order_by(ReplyInstructionModel.created_at)
             .limit(limit)
         )
         return list(self._db.scalars(stmt).all())
+
+    def count_pending_replies(self) -> int:
+        val = self._db.scalar(
+            select(func.count(ReplyInstructionModel.id)).where(
+                ReplyInstructionModel.status.in_(_DELIVERABLE_REPLY_STATES)
+            )
+        )
+        return int(val or 0)
 
     def update_reply_outcome(
         self,
@@ -176,9 +357,34 @@ class BridgeRepository:
         reply = self._db.get(ReplyInstructionModel, reply_id)
         if reply is None or reply.device_id != device_id:
             return None
-        reply.status = status
+
+        normalized_target = _OUTCOME_STATUS_MAP.get(status.strip().lower(), status.strip().upper())
+        current_state = reply.status
+        if current_state != normalized_target:
+            allowed = _ALLOWED_TRANSITIONS.get(current_state, frozenset())
+            if normalized_target not in allowed:
+                raise ReplyStateTransitionError(
+                    f"Cannot transition reply from '{current_state}' to '{normalized_target}'."
+                )
+
+        now = _utcnow()
+        reply.status = normalized_target
         reply.failure_reason = failure_reason
-        reply.updated_at = _utcnow()
+        reply.updated_at = now
+
+        if reply.event_id:
+            evt_row = self.get_processed_event(f"{device_id}:{reply.event_id}")
+            if evt_row is not None:
+                if normalized_target == ReplyInstructionLifecycle.DISPATCHED.value:
+                    evt_row.processing_stage = "DISPATCHED"
+                elif normalized_target == ReplyInstructionLifecycle.DISPATCHING.value:
+                    evt_row.processing_stage = "ANDROID_DISPATCH_ATTEMPTED"
+                elif normalized_target in _TERMINAL_REPLY_STATES:
+                    evt_row.processing_stage = "PERMANENT_FAILURE"
+                else:
+                    evt_row.processing_stage = "RETRYABLE_FAILURE"
+                evt_row.updated_at = now
+
         self._db.commit()
         self._db.refresh(reply)
         return reply

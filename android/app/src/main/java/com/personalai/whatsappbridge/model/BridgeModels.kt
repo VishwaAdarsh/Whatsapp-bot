@@ -6,12 +6,16 @@ import org.json.JSONObject
 data class ReplyActionMetadata(
     val actionKey: String,
     val title: String,
-    val supportsFreeForm: Boolean = true
+    val supportsFreeForm: Boolean = true,
+    val hasPendingIntent: Boolean = true
 ) {
+    fun isUsable(): Boolean = supportsFreeForm && hasPendingIntent
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("action_key", actionKey)
         put("title", title)
         put("supports_free_form", supportsFreeForm)
+        put("has_pending_intent", hasPendingIntent)
     }
 }
 
@@ -27,7 +31,8 @@ data class NormalizedBridgeEvent(
     val isGroup: Boolean,
     val isRedacted: Boolean,
     val availableReplyActions: List<ReplyActionMetadata>,
-    val metadata: Map<String, String>
+    val metadata: Map<String, String>,
+    val traceId: String = ""
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("event_id", eventId)
@@ -44,6 +49,7 @@ data class NormalizedBridgeEvent(
             availableReplyActions.forEach { put(it.toJson()) }
         })
         put("metadata", JSONObject(metadata))
+        if (traceId.isNotEmpty()) put("trace_id", traceId)
     }
 }
 

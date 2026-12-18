@@ -8,6 +8,7 @@ from collections.abc import Generator
 
 from fastapi import Depends, Header, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.agent.orchestrator import AgentOrchestrator
@@ -22,6 +23,7 @@ from app.intelligence.memory_service import MemoryService
 from app.llm.base import LLMProvider
 from app.llm.openai_compat import build_llm_provider
 from app.logging_config import get_logger
+from app.observability import metrics
 from app.productivity.nl_handler import ProductivityNLHandler
 from app.security.policy import SlidingWindowRateLimiter
 from app.tools.base import ToolRegistry
@@ -148,7 +150,18 @@ def require_device_auth(
             )
 
     repo = BridgeRepository(db)
-    device = repo.get_device(x_device_id)
+    try:
+        device = repo.get_device(x_device_id)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        metrics.inc("database_operation_errors_total", operation="read")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={
+                "detail": "Database read failed during device authentication.",
+                "reason_code": "DATABASE_READ_FAILED",
+            },
+        ) from exc
     if device is None or not device.is_active:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -162,7 +175,11 @@ def require_device_auth(
             detail="Invalid device token.",
         )
 
-    repo.touch_device(device)
+    try:
+        repo.touch_device(device)
+    except SQLAlchemyError:
+        db.rollback()
+        metrics.inc("database_operation_errors_total", operation="write")
     return device
 
 

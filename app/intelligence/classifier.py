@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from app.intelligence.time_normalizer import normalize_relative_time
 from app.llm.base import LLMMessage, LLMProvider
+from app.observability import metrics
 from app.schemas.intelligence import IntentCategory, IntentClassificationResult
 
 _CLASSIFIER_SYSTEM_PROMPT = """You are an intent and entity classifier for a personal AI assistant supporting English, Hindi, and Hinglish.
@@ -131,6 +132,7 @@ class IntentClassifier:
                     return IntentClassificationResult.model_validate(data)
                 raise
         except (json.JSONDecodeError, ValidationError):
+            metrics.inc("ai_provider_errors_total", provider="classifier", reason_code="AI_RESPONSE_INVALID")
             return IntentClassificationResult(
                 intent=IntentCategory.AMBIGUOUS_REQUEST,
                 confidence=0.0,

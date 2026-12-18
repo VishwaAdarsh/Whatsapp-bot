@@ -10,6 +10,7 @@ import com.personalai.whatsappbridge.model.NormalizedBridgeEvent
 import com.personalai.whatsappbridge.model.ReplyActionMetadata
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.UUID
 
 data class RawNotificationSnapshot(
     val packageName: String,
@@ -30,6 +31,10 @@ object WhatsAppNotificationParser {
 
     fun isEligiblePackage(packageName: String?): Boolean {
         return packageName != null && BridgeConfig.SUPPORTED_WHATSAPP_PACKAGES.contains(packageName)
+    }
+
+    fun hasUsableReplyAction(actions: List<ReplyActionMetadata>): Boolean {
+        return actions.any { it.isUsable() }
     }
 
     fun parseSnapshot(snapshot: RawNotificationSnapshot, deviceId: String): NormalizedBridgeEvent? {
@@ -61,6 +66,8 @@ object WhatsAppNotificationParser {
         if (conversationId == null) metadata["missing_conversation"] = "true"
         if (isRedacted) metadata["redacted_or_empty"] = "true"
         if (isVoicePlaceholder) metadata["voice_note_detected"] = "true"
+        val usableCount = snapshot.replyActions.count { it.isUsable() }
+        metadata["usable_reply_actions"] = usableCount.toString()
 
         val messageTimeMs = snapshot.latestMessageTimeMs ?: snapshot.postTimeMs
         val stableEventId = computeStableEventId(
@@ -70,6 +77,7 @@ object WhatsAppNotificationParser {
             text = if (isRedacted) "" else trimmedText.orEmpty(),
             postTimeMs = messageTimeMs
         )
+        val traceId = "tr-" + UUID.randomUUID().toString().replace("-", "").take(16)
 
         return NormalizedBridgeEvent(
             eventId = stableEventId,
@@ -83,7 +91,8 @@ object WhatsAppNotificationParser {
             isGroup = snapshot.isGroupConversation,
             isRedacted = isRedacted,
             availableReplyActions = snapshot.replyActions,
-            metadata = metadata
+            metadata = metadata,
+            traceId = traceId
         )
     }
 
@@ -103,10 +112,12 @@ object WhatsAppNotificationParser {
             val remoteInputs = action.remoteInputs
             if (remoteInputs != null && remoteInputs.isNotEmpty()) {
                 val supportsFreeForm = remoteInputs.any { it.allowFreeFormInput }
+                val hasIntent = action.actionIntent != null
                 ReplyActionMetadata(
                     actionKey = "action_$idx",
                     title = action.title?.toString() ?: "Reply",
-                    supportsFreeForm = supportsFreeForm
+                    supportsFreeForm = supportsFreeForm,
+                    hasPendingIntent = hasIntent
                 )
             } else {
                 null

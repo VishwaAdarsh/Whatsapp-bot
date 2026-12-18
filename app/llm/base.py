@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any
 
 
@@ -46,8 +47,29 @@ class LLMResult:
     finish_reason: str = "stop"
 
 
+class LLMErrorCategory(str, Enum):
+    """Machine-readable classification of LLM provider failures."""
+
+    TIMEOUT = "AI_PROVIDER_TIMEOUT"
+    INVALID_RESPONSE = "AI_RESPONSE_INVALID"
+    PROVIDER_ERROR = "AI_PROVIDER_ERROR"
+
+
 class LLMProviderError(RuntimeError):
     """Raised when an LLM provider request fails or is misconfigured."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_category: LLMErrorCategory = LLMErrorCategory.PROVIDER_ERROR,
+        retryable: bool = False,
+        status_code: int = 502,
+    ) -> None:
+        super().__init__(message)
+        self.error_category = error_category
+        self.retryable = retryable
+        self.status_code = status_code
 
 
 class LLMProvider(ABC):

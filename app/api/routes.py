@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
 
 from app.agent.orchestrator import AgentOrchestrator
-from app.api.deps import enforce_agent_rate_limit, get_db, get_orchestrator, require_api_token
+from app.api.deps import enforce_agent_rate_limit, get_app_settings, get_db, get_orchestrator, require_api_token
+from app.config import Settings
+from app.db.bridge_repository import BridgeRepository
 from app.db.intelligence_repository import IntelligenceRepository
 from app.db.repository import SessionRepository
 from app.db.session import check_database_connection
 from app.intelligence.memory_service import contains_sensitive_secret
+from app.observability import metrics
 from app.schemas.agent import (
     AgentResponse,
     MessageOut,
@@ -32,12 +36,104 @@ router = APIRouter()
 
 
 @router.api_route("/health", methods=["GET", "HEAD"], tags=["system"])
-def health_check(request: Request) -> dict[str, object]:
-    """Liveness and database connectivity check."""
+def health_check(request: Request) -> JSONResponse:
+    """Dependency-aware health check (returns 503 when PostgreSQL/DB is unreachable)."""
     db_ok = check_database_connection(request.app.state.engine)
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if db_ok else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={
+            "status": "ok" if db_ok else "degraded",
+            "database_connected": db_ok,
+        },
+    )
+
+
+@router.api_route("/health/live", methods=["GET", "HEAD"], tags=["system"])
+def liveness_check() -> dict[str, str]:
+    """Process liveness probe."""
+    return {"status": "alive"}
+
+
+@router.api_route("/health/ready", methods=["GET", "HEAD"], tags=["system"])
+def readiness_check(request: Request, settings: Settings = Depends(get_app_settings)) -> JSONResponse:
+    """Readiness probe checking database connectivity and critical server configuration."""
+    db_ok = check_database_connection(request.app.state.engine)
+    token_ok = bool(settings.agent_api_token.get_secret_value().strip())
+    llm_ok = bool(
+        settings.sarvam_api_key.get_secret_value().strip()
+        or settings.llm_api_key.get_secret_value().strip()
+    )
+    ready = db_ok and token_ok and llm_ok
+    return JSONResponse(
+        status_code=status.HTTP_200_OK if ready else status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={
+            "status": "ready" if ready else "not_ready",
+            "database_connected": db_ok,
+            "auth_configured": token_ok,
+            "llm_configured": llm_ok,
+        },
+    )
+
+
+@router.get("/api/v1/metrics", dependencies=[Depends(require_api_token)], tags=["system"])
+def get_metrics(db: Session = Depends(get_db)) -> dict[str, object]:
+    """Return bounded operational counters, duration stats, and pending replies gauge."""
+    pending_count = BridgeRepository(db).count_pending_replies()
+    return metrics.snapshot(pending_replies_count=pending_count)
+
+
+@router.get("/api/v1/diagnostics", dependencies=[Depends(require_api_token)], tags=["system"])
+def get_system_diagnostics(
+    request: Request,
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> dict[str, object]:
+    """Authenticated system diagnostics without exposing secrets or message contents."""
+    from datetime import datetime, timedelta, timezone
+    from sqlalchemy import desc, select
+    from app.db.models import AuditLogModel, ProcessedEventModel, ProductivityPreferenceModel
+
+    db_ok = check_database_connection(request.app.state.engine)
+    pref = db.get(ProductivityPreferenceModel, "owner")
+    recent_events = list(
+        db.scalars(select(ProcessedEventModel).order_by(desc(ProcessedEventModel.created_at)).limit(15)).all()
+    )
+    last_hb = db.scalars(
+        select(AuditLogModel)
+        .where(AuditLogModel.event_type == "worker_heartbeat")
+        .order_by(desc(AuditLogModel.created_at))
+        .limit(1)
+    ).first()
+    worker_alive = False
+    if last_hb is not None and last_hb.created_at is not None:
+        hb_utc = (
+            last_hb.created_at.replace(tzinfo=timezone.utc)
+            if last_hb.created_at.tzinfo is None
+            else last_hb.created_at.astimezone(timezone.utc)
+        )
+        worker_alive = (datetime.now(timezone.utc) - hb_utc) <= timedelta(seconds=180)
+    pending_count = BridgeRepository(db).count_pending_replies()
     return {
-        "status": "ok" if db_ok else "degraded",
         "database_connected": db_ok,
+        "enable_bridge_auto_reply": settings.enable_bridge_auto_reply,
+        "agent_paused": pref.agent_paused if pref else False,
+        "llm_provider": settings.llm_provider,
+        "llm_model": settings.llm_model,
+        "worker_status": "running" if worker_alive else "not_detected_or_stale",
+        "last_worker_heartbeat_utc": last_hb.created_at.isoformat() if last_hb and last_hb.created_at else None,
+        "pending_replies_count": pending_count,
+        "recent_event_decisions": [
+            {
+                "trace_id": e.trace_id,
+                "status": e.status,
+                "stage": e.processing_stage,
+                "decision_status": e.decision_status,
+                "reason_code": e.decision_reason_code,
+                "created_at": e.created_at.isoformat() if e.created_at else None,
+            }
+            for e in recent_events
+        ],
+        "metrics": metrics.snapshot(pending_replies_count=pending_count),
     }
 
 

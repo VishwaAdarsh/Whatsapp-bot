@@ -953,4 +953,18 @@ established.
   1. **Managed PostgreSQL / Databricks Lakebase:** `DATABASE_URL` remained `unset`; migrations `0001`–`0006` and queries are verified on SQLite, pending live PostgreSQL/Lakebase execution.
   2. **Physical Samsung Galaxy A16:** No device was attached over ADB; physical-device notification capture, `RemoteInput`, Share Sheet audio upload, and token rotation/revocation remain pending real-device testing.
   3. **Outbound WhatsApp Reminder Delivery:** Unsupported via `NotificationListenerService`/`RemoteInput`; reminders persist and report `unsupported_outbound_whatsapp` honestly.
-- **Final Documentation:** Created [FINAL_PROJECT_DOCUMENTATION.md](FINAL_PROJECT_DOCUMENTATION.md).
+- **Final Documentation:** Updated [FINAL_PROJECT_DOCUMENTATION.md](FINAL_PROJECT_DOCUMENTATION.md).
+
+
+------------------------------------------------------------------------
+
+# 24. Reliability, Diagnostics & Auto-Reply Recovery Remediation
+
+- **Status:** Backend & Android remediation complete and verified locally (**61 Python tests passed in 128.02s** including 5 live Sarvam AI tests; **15 Android JVM tests passed** + updated `app-debug.apk` built cleanly via Gradle). Production deployment of `0008_reliability_diagnostics_tracing` to Render and 5/15/30-minute physical-device idle validation on `motorola moto g35 5G` are ready to execute next.
+- **Database Migration (`0008_reliability_diagnostics_tracing`):** Added `trace_id`, `processing_stage`, `decision_status`, `decision_reason_code`, and `updated_at` to `processed_events`, plus `trace_id` and `event_id` to `reply_instructions`; persisted `ProcessedEventModel` + `ReplyInstructionModel` atomically in a single transaction via `BridgeRepository.record_event_and_optional_reply`.
+- **Standardized Reason Codes & Observability (`app/schemas/bridge.py`, `app/observability.py`, `app/api/bridge_routes.py`, `app/api/routes.py`):**
+  - Implemented centralized `ReplyReasonCode` (covering all 19 PRD decision/failure codes + `NON_TEXT_EVENT`), `BridgeEventStage`, `ReplyInstructionLifecycle` (`AVAILABLE -> DISPATCHING -> DISPATCHED/EXPIRED/FAILED/CANCELLED` transition validation), privacy-safe identifier masking (`mask_identifier`), bounded counters/timings (`/api/v1/metrics`), dependency-aware `/health` (`503` on DB down), `/health/live`, `/health/ready`, `/api/v1/diagnostics`, and throttled worker heartbeats (`app/worker.py`).
+- **AI & Database Resilience (`app/llm/sarvam_provider.py`, `app/db/session.py`, `app/agent/orchestrator.py`):**
+  - Classified `LLMErrorCategory` (`AI_PROVIDER_TIMEOUT`, `AI_PROVIDER_ERROR`, `AI_RESPONSE_INVALID`), added bounded backoff+jitter retries on transient errors, suppressed synthetic fallback replies on live `notification_posted` turns so empty outputs map honestly to `EMPTY_AI_REPLY`, and added PostgreSQL `connect_timeout=10`, TCP keepalives, bounded pooling, and `503 DATABASE_READ_FAILED` / `DATABASE_WRITE_FAILED` error mapping.
+- **Android Bridge Diagnostics (`android/`):**
+  - Updated `WhatsAppNotificationParser` to verify both `actionIntent != null` and `allowFreeFormInput == true` and emit `trace_id`; fixed notification replacement race (`postTimeMs` check) and added per-`replyId` local dispatch dedup in `RemoteInputReplyExecutor`; added HTTP `429`/5xx bounded retries (`MAX_DELIVERY_ATTEMPTS = 5`) and persistent `BridgeDiagnosticsStore` rendering all 12 PRD diagnostic fields in device local timezone in `MainActivity`.

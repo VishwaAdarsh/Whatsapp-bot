@@ -7,6 +7,7 @@ import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.personalai.whatsappbridge.config.BridgeConfig
+import com.personalai.whatsappbridge.diagnostics.BridgeDiagnosticsStore
 import com.personalai.whatsappbridge.parser.WhatsAppNotificationParser
 import com.personalai.whatsappbridge.reply.RemoteInputReplyExecutor
 import com.personalai.whatsappbridge.security.DeviceCredentialStore
@@ -26,6 +27,7 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
         super.onListenerConnected()
         isConnected = true
         listenerConnectedState = true
+        BridgeDiagnosticsStore(applicationContext).updateListenerState(connected = true)
         Log.i(TAG, "NotificationListener connected")
         sendBroadcast(Intent(BridgeConfig.ACTION_LISTENER_STATE_CHANGED).setPackage(packageName))
     }
@@ -33,6 +35,7 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
     override fun onListenerDisconnected() {
         isConnected = false
         listenerConnectedState = false
+        BridgeDiagnosticsStore(applicationContext).updateListenerState(connected = false)
         Log.i(TAG, "NotificationListener disconnected")
         sendBroadcast(Intent(BridgeConfig.ACTION_LISTENER_STATE_CHANGED).setPackage(packageName))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -63,8 +66,9 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
             return
         }
 
-        // Cache active RemoteInput target if available
-        RemoteInputReplyExecutor.cacheFromNotification(sbn, event.conversationIdentifier)
+        // Cache active RemoteInput target if available & record honest action state
+        val actionState = RemoteInputReplyExecutor.cacheFromNotification(sbn, event.conversationIdentifier)
+        BridgeDiagnosticsStore(applicationContext).recordNotificationSeen(actionState = actionState)
 
         // Do not forward redacted or empty notifications to the AI backend
         if (event.isRedacted || event.messageText.isNullOrBlank()) {
@@ -77,7 +81,7 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
         deliveryExecutor.execute {
             try {
                 val outcome = EventDeliveryWorker.deliverNow(appCtx, creds, payloadStr)
-                if (outcome == EventDeliveryWorker.DeliveryOutcome.RETRY) {
+                if (outcome == com.personalai.whatsappbridge.worker.DeliveryOutcome.RETRY) {
                     EventDeliveryWorker.enqueue(
                         context = appCtx,
                         eventId = event.eventId,
@@ -97,7 +101,7 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
         if (sbn == null) return
         if (WhatsAppNotificationParser.isEligiblePackage(sbn.packageName)) {
-            RemoteInputReplyExecutor.removeByNotificationKey(sbn.key)
+            RemoteInputReplyExecutor.removeByNotificationKey(sbn.key, sbn.postTime)
         }
     }
 

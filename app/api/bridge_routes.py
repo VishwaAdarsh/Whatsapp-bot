@@ -1,8 +1,14 @@
-"""Phase 2 API routes for secure device pairing, bridge events, and reply outcomes."""
+"""Phase 2+ API routes for secure device pairing, traced bridge events, reply lifecycle, and voice."""
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from sqlalchemy import desc, select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.agent.orchestrator import AgentOrchestrator
@@ -17,17 +23,18 @@ from app.api.deps import (
     require_device_auth,
 )
 from app.config import Settings
-from app.voice.audio_storage import TempAudioStore
-from app.voice.pipeline import VoicePipelineService
-from app.voice.stt_base import SpeechToTextProvider
-from app.voice.tts_base import TextToSpeechProvider
-from app.db.bridge_repository import BridgeRepository
-from app.db.models import DeviceModel, ProductivityPreferenceModel, ReplyInstructionModel
+from app.db.bridge_repository import BridgeRepository, ReplyStateTransitionError
+from app.db.models import ContactModel, DeviceModel, ProductivityPreferenceModel, ReplyInstructionModel
 from app.db.repository import SessionRepository
+from app.db.session import check_database_connection
+from app.intelligence.contact_resolver import ContactResolver
+from app.llm.base import LLMProviderError
 from app.logging_config import get_logger
-from app.schemas.agent import NormalizedInput
+from app.observability import mask_identifier, metrics, new_trace_id
+from app.schemas.agent import AgentResponse, NormalizedInput
 from app.schemas.bridge import (
     BridgeEventAck,
+    BridgeEventStage,
     CreatePairingCodeRequest,
     CreatePairingCodeResponse,
     DevicePairRequest,
@@ -36,13 +43,189 @@ from app.schemas.bridge import (
     NormalizedBridgeEvent,
     PauseToggleRequest,
     PendingReplyInstructionOut,
+    ReplyDecisionOut,
+    ReplyDecisionStatus,
+    ReplyInstructionLifecycle,
     ReplyOutcomeRequest,
+    ReplyReasonCode,
     VoiceIngestAck,
 )
+from app.security.policy import evaluate_input_policy
+from app.voice.audio_storage import TempAudioStore
+from app.voice.pipeline import VoicePipelineService
+from app.voice.stt_base import SpeechToTextProvider
+from app.voice.tts_base import TextToSpeechProvider
 
 logger = get_logger(__name__)
 
 bridge_router = APIRouter()
+
+_IGNORED_SYSTEM_TEXTS = frozenset(
+    {
+        "checking for new messages",
+        "checking for new calls",
+        "ongoing voice call",
+        "ongoing video call",
+        "incoming voice call",
+        "incoming video call",
+        "missed voice call",
+        "missed video call",
+        "this message was deleted",
+        "you deleted this message",
+        "waiting for this message",
+    }
+)
+
+
+class BridgeProcessingError(RuntimeError):
+    """Structured retryable/permanent error raised during bridge event processing."""
+
+    def __init__(
+        self,
+        *,
+        status_code: int,
+        trace_id: str,
+        reason_code: ReplyReasonCode,
+        processing_stage: str,
+        detail: str,
+    ) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
+        self.trace_id = trace_id
+        self.reason_code = reason_code
+        self.processing_stage = processing_stage
+        self.detail = detail
+
+
+def _has_usable_reply_action(actions: list[Any]) -> bool:
+    """Verify at least one notification action has both a PendingIntent and free-form RemoteInput."""
+    return any(bool(a.supports_free_form and getattr(a, "has_pending_intent", True)) for a in actions)
+
+
+def _evaluate_reply_policy(
+    *,
+    db: Session,
+    device: DeviceModel,
+    event: NormalizedBridgeEvent,
+    conv_id: str | None,
+    text: str,
+    agent_resp: AgentResponse,
+    settings: Settings,
+    agent_paused: bool,
+) -> ReplyDecisionOut:
+    """Evaluate all ordered auto-reply eligibility gates and return an explicit decision."""
+    if not settings.enable_bridge_auto_reply:
+        return ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.AUTO_REPLY_DISABLED,
+            detail="Global ENABLE_BRIDGE_AUTO_REPLY is disabled.",
+        )
+    if agent_paused:
+        return ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.AGENT_PAUSED,
+            detail="Agent is currently paused by owner.",
+        )
+    if not conv_id:
+        return ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.MISSING_CONVERSATION_ID,
+            detail="Missing conversation_identifier and sender_display_name.",
+        )
+    if not _has_usable_reply_action(event.available_reply_actions):
+        return ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.NO_REPLY_ACTION,
+            detail="Notification lacks a compatible free-form RemoteInput action with PendingIntent.",
+        )
+    if agent_resp.ai_empty_reply or not (agent_resp.reply or "").strip():
+        return ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.EMPTY_AI_REPLY,
+            detail="AI provider returned an empty reply.",
+        )
+
+    resolver = ContactResolver(db)
+    if event.is_group:
+        res_group = resolver.resolve(conv_id, user_id="owner")
+        group_allowed = False
+        if res_group.status == "resolved" and res_group.resolved_contact is not None:
+            group_row = db.get(ContactModel, res_group.resolved_contact.id)
+            group_allowed = bool(group_row and group_row.auto_reply_enabled)
+        if not group_allowed:
+            return ReplyDecisionOut(
+                status=ReplyDecisionStatus.SKIPPED,
+                reason_code=ReplyReasonCode.GROUP_AUTO_REPLY_DISABLED,
+                detail="Group conversation does not have auto-reply enabled.",
+            )
+    else:
+        sender_lookup = event.sender_display_name or conv_id
+        res_contact = resolver.resolve(sender_lookup, user_id="owner")
+        if res_contact.status == "resolved" and res_contact.resolved_contact is not None:
+            contact_row = db.get(ContactModel, res_contact.resolved_contact.id)
+            if not (contact_row and contact_row.auto_reply_enabled):
+                return ReplyDecisionOut(
+                    status=ReplyDecisionStatus.SKIPPED,
+                    reason_code=ReplyReasonCode.CONTACT_AUTO_REPLY_DISABLED,
+                    detail="Saved contact has auto_reply_enabled=False.",
+                )
+        elif res_contact.status == "ambiguous":
+            return ReplyDecisionOut(
+                status=ReplyDecisionStatus.SKIPPED,
+                reason_code=ReplyReasonCode.CONTACT_AUTO_REPLY_DISABLED,
+                detail="Ambiguous contact match; auto-reply withheld for safety.",
+            )
+
+    sensitive_check = evaluate_input_policy(text, is_untrusted_external=False)
+    if not sensitive_check.allowed:
+        return ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.SENSITIVE_POLICY_BLOCKED,
+            detail=sensitive_check.reason,
+        )
+
+    now = datetime.now(timezone.utc)
+    recent_cutoff = now - timedelta(seconds=5)
+    recent_reply = db.scalars(
+        select(ReplyInstructionModel)
+        .where(
+            ReplyInstructionModel.device_id == device.id,
+            ReplyInstructionModel.conversation_identifier == conv_id,
+            ReplyInstructionModel.created_at >= recent_cutoff,
+        )
+        .order_by(desc(ReplyInstructionModel.created_at))
+        .limit(1)
+    ).first()
+    if recent_reply is not None:
+        return ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.RECENT_REPLY_DUPLICATE,
+            detail="Suppressed duplicate reply within 5-second burst window.",
+        )
+
+    echo_cutoff = now - timedelta(seconds=60)
+    last_reply = db.scalars(
+        select(ReplyInstructionModel)
+        .where(
+            ReplyInstructionModel.device_id == device.id,
+            ReplyInstructionModel.conversation_identifier == conv_id,
+            ReplyInstructionModel.created_at >= echo_cutoff,
+        )
+        .order_by(desc(ReplyInstructionModel.created_at))
+        .limit(1)
+    ).first()
+    if last_reply is not None and last_reply.reply_text.strip() == text:
+        return ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.REPLY_ECHO_SUPPRESSED,
+            detail="Incoming notification matched recently sent reply echo within 60s.",
+        )
+
+    return ReplyDecisionOut(
+        status=ReplyDecisionStatus.QUEUED,
+        reason_code=ReplyReasonCode.REPLY_QUEUED,
+        detail="Eligible for Android RemoteInput dispatch.",
+    )
 
 
 @bridge_router.post(
@@ -132,14 +315,24 @@ def pair_device(payload: DevicePairRequest, db: Session = Depends(get_db)) -> De
 
 
 @bridge_router.get("/api/v1/bridge/status", response_model=DeviceStatusResponse, tags=["bridge"])
-def get_bridge_status(device: DeviceModel = Depends(require_device_auth)) -> DeviceStatusResponse:
-    """Verify device authentication and return current bridge status."""
+def get_bridge_status(
+    request: Request,
+    device: DeviceModel = Depends(require_device_auth),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_app_settings),
+) -> DeviceStatusResponse:
+    """Verify device authentication and return current bridge & backend readiness status."""
+    db_ok = check_database_connection(request.app.state.engine)
+    pref = db.get(ProductivityPreferenceModel, "owner")
     return DeviceStatusResponse(
         device_id=device.id,
         device_name=device.device_name,
         is_active=device.is_active,
         is_paused=device.is_paused,
         last_seen_at=device.last_seen_at,
+        database_connected=db_ok,
+        agent_paused=pref.agent_paused if pref else False,
+        enable_bridge_auto_reply=settings.enable_bridge_auto_reply,
     )
 
 
@@ -184,8 +377,15 @@ def ingest_bridge_event(
     orchestrator: AgentOrchestrator = Depends(get_orchestrator),
     settings: Settings = Depends(get_app_settings),
 ) -> BridgeEventAck:
-    """Ingest a normalized event from the Android bridge and forward eligible text to Phase 1 orchestrator."""
+    """Ingest a normalized event with trace ID, explicit policy decisions, and atomic persistence."""
+    started_at = time.perf_counter()
+    trace_id = event.trace_id or new_trace_id()
+    conv_id = event.conversation_identifier or event.sender_display_name
+    conv_ref = mask_identifier(conv_id)
+    metrics.inc("bridge_events_received_total", status="received")
+
     if event.device_id != device.id:
+        metrics.inc("bridge_events_failed_total", reason_code="DEVICE_MISMATCH")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Event device_id does not match authenticated device.",
@@ -193,77 +393,207 @@ def ingest_bridge_event(
 
     bridge_repo = BridgeRepository(db)
     idem_key = f"{device.id}:{event.event_id}"
-    existing = bridge_repo.get_processed_event(idem_key)
-    if existing is not None:
-        pending_id: str | None = None
-        pending_text: str | None = None
-        pending_conv: str | None = None
-        if existing.session_id:
-            from datetime import datetime, timedelta, timezone
-            from sqlalchemy import desc, select
 
-            cutoff = datetime.now(timezone.utc) - timedelta(minutes=15)
-            pending_row = db.scalars(
-                select(ReplyInstructionModel)
-                .where(
-                    ReplyInstructionModel.device_id == device.id,
-                    ReplyInstructionModel.session_id == existing.session_id,
-                    ReplyInstructionModel.status == "pending",
-                    ReplyInstructionModel.created_at >= cutoff,
-                )
-                .order_by(desc(ReplyInstructionModel.created_at))
-                .limit(1)
-            ).first()
-            if pending_row is not None:
-                pending_id = pending_row.id
-                pending_text = pending_row.reply_text
-                pending_conv = pending_row.conversation_identifier
+    try:
+        existing = bridge_repo.get_processed_event(idem_key)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        metrics.inc("database_operation_errors_total", operation="read")
+        metrics.inc("bridge_events_failed_total", reason_code=ReplyReasonCode.DATABASE_READ_FAILED.value)
+        logger.error(
+            "Database read failed checking bridge event idempotency",
+            extra={"extra_fields": {"trace_id": trace_id, "device_id": device.id[:8], "stage": BridgeEventStage.DEDUPLICATED.value}},
+        )
+        raise BridgeProcessingError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            trace_id=trace_id,
+            reason_code=ReplyReasonCode.DATABASE_READ_FAILED,
+            processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+            detail="Database read failed while checking event deduplication.",
+        ) from exc
+
+    if existing is not None:
+        effective_trace = existing.trace_id or trace_id
+        try:
+            pending_row = bridge_repo.find_recoverable_reply_for_event(
+                device_id=device.id,
+                event_id=event.event_id,
+                session_id=existing.session_id,
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            metrics.inc("database_operation_errors_total", operation="read")
+            metrics.inc("bridge_events_failed_total", reason_code=ReplyReasonCode.DATABASE_READ_FAILED.value)
+            raise BridgeProcessingError(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                trace_id=effective_trace,
+                reason_code=ReplyReasonCode.DATABASE_READ_FAILED,
+                processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+                detail="Database read failed while recovering pending reply.",
+            ) from exc
+
+        metrics.inc("bridge_events_processed_total", status="duplicate", reason_code=ReplyReasonCode.EVENT_DUPLICATE.value)
+        if pending_row is not None:
+            return BridgeEventAck(
+                event_id=event.event_id,
+                status="duplicate",
+                trace_id=effective_trace,
+                processing_stage=BridgeEventStage.REPLY_AVAILABLE.value,
+                reply_decision=ReplyDecisionOut(
+                    status=ReplyDecisionStatus.QUEUED,
+                    reason_code=ReplyReasonCode.EVENT_DUPLICATE,
+                    detail="Duplicate event recovered unexecuted pending reply.",
+                ),
+                session_id=existing.session_id,
+                pending_reply_id=pending_row.id,
+                pending_reply_text=pending_row.reply_text,
+                conversation_identifier=pending_row.conversation_identifier,
+            )
         return BridgeEventAck(
             event_id=event.event_id,
             status="duplicate",
+            trace_id=effective_trace,
+            processing_stage=existing.processing_stage or BridgeEventStage.DEDUPLICATED.value,
+            reply_decision=ReplyDecisionOut(
+                status=ReplyDecisionStatus.SKIPPED,
+                reason_code=ReplyReasonCode.EVENT_DUPLICATE,
+                detail=f"Event already processed (prior reason: {existing.decision_reason_code or existing.status}).",
+            ),
             session_id=existing.session_id,
-            pending_reply_id=pending_id,
-            pending_reply_text=pending_text,
-            conversation_identifier=pending_conv,
         )
 
     if device.is_paused:
-        bridge_repo.record_processed_event(
-            idempotency_key=idem_key,
-            device_id=device.id,
-            event_type=event.event_type,
-            status="ignored_paused",
+        decision = ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.AGENT_PAUSED,
+            detail="Device bridge forwarding is paused.",
         )
-        return BridgeEventAck(event_id=event.event_id, status="ignored_paused")
+        try:
+            bridge_repo.record_processed_event(
+                idempotency_key=idem_key,
+                device_id=device.id,
+                event_type=event.event_type,
+                status="ignored_paused",
+                trace_id=trace_id,
+                processing_stage=BridgeEventStage.SKIPPED.value,
+                decision_status=decision.status.value,
+                decision_reason_code=decision.reason_code.value,
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            metrics.inc("database_operation_errors_total", operation="write")
+            raise BridgeProcessingError(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                trace_id=trace_id,
+                reason_code=ReplyReasonCode.DATABASE_WRITE_FAILED,
+                processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+                detail="Database write failed while recording paused event.",
+            ) from exc
+        metrics.inc("bridge_events_processed_total", status="ignored_paused", reason_code=decision.reason_code.value)
+        metrics.inc("auto_reply_skipped_total", reason_code=decision.reason_code.value)
+        return BridgeEventAck(
+            event_id=event.event_id,
+            status="ignored_paused",
+            trace_id=trace_id,
+            processing_stage=BridgeEventStage.SKIPPED.value,
+            reply_decision=decision,
+        )
 
     text = (event.message_text or "").strip()
-    _system_texts = {
-        "checking for new messages",
-        "checking for new calls",
-        "ongoing voice call",
-        "ongoing video call",
-        "incoming voice call",
-        "incoming video call",
-        "missed voice call",
-        "missed video call",
-        "this message was deleted",
-        "you deleted this message",
-        "waiting for this message",
-    }
-    if event.is_redacted or not text or text.lower() in _system_texts:
-        bridge_repo.record_processed_event(
-            idempotency_key=idem_key,
-            device_id=device.id,
-            event_type=event.event_type,
-            status="ignored_non_text",
+    if event.is_redacted or not text or text.lower() in _IGNORED_SYSTEM_TEXTS:
+        decision = ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.NON_TEXT_EVENT,
+            detail="Redacted, empty, or WhatsApp system notification ignored.",
         )
-        return BridgeEventAck(event_id=event.event_id, status="ignored_non_text")
+        try:
+            bridge_repo.record_processed_event(
+                idempotency_key=idem_key,
+                device_id=device.id,
+                event_type=event.event_type,
+                status="ignored_non_text",
+                trace_id=trace_id,
+                processing_stage=BridgeEventStage.SKIPPED.value,
+                decision_status=decision.status.value,
+                decision_reason_code=decision.reason_code.value,
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            metrics.inc("database_operation_errors_total", operation="write")
+            raise BridgeProcessingError(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                trace_id=trace_id,
+                reason_code=ReplyReasonCode.DATABASE_WRITE_FAILED,
+                processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+                detail="Database write failed while recording ignored non-text event.",
+            ) from exc
+        metrics.inc("bridge_events_processed_total", status="ignored_non_text", reason_code=decision.reason_code.value)
+        metrics.inc("auto_reply_skipped_total", reason_code=decision.reason_code.value)
+        return BridgeEventAck(
+            event_id=event.event_id,
+            status="ignored_non_text",
+            trace_id=trace_id,
+            processing_stage=BridgeEventStage.SKIPPED.value,
+            reply_decision=decision,
+        )
 
     channel = "whatsapp_android"
-    conv_id = event.conversation_identifier or event.sender_display_name
-    existing_session = (
-        bridge_repo.find_latest_session_for_conversation(channel, conv_id) if conv_id else None
-    )
+    try:
+        existing_session = (
+            bridge_repo.find_latest_session_for_conversation(channel, conv_id) if conv_id else None
+        )
+        pref = db.get(ProductivityPreferenceModel, "owner")
+        agent_paused = pref.agent_paused if pref else False
+    except SQLAlchemyError as exc:
+        db.rollback()
+        metrics.inc("database_operation_errors_total", operation="read")
+        metrics.inc("bridge_events_failed_total", reason_code=ReplyReasonCode.DATABASE_READ_FAILED.value)
+        raise BridgeProcessingError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            trace_id=trace_id,
+            reason_code=ReplyReasonCode.DATABASE_READ_FAILED,
+            processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+            detail="Database read failed while resolving conversation or agent state.",
+        ) from exc
+
+    if agent_paused:
+        decision = ReplyDecisionOut(
+            status=ReplyDecisionStatus.SKIPPED,
+            reason_code=ReplyReasonCode.AGENT_PAUSED,
+            detail="Global emergency kill switch (agent_paused) is active.",
+        )
+        try:
+            bridge_repo.record_processed_event(
+                idempotency_key=idem_key,
+                device_id=device.id,
+                event_type=event.event_type,
+                status="ignored_paused",
+                session_id=existing_session.id if existing_session else None,
+                trace_id=trace_id,
+                processing_stage=BridgeEventStage.SKIPPED.value,
+                decision_status=decision.status.value,
+                decision_reason_code=decision.reason_code.value,
+            )
+        except SQLAlchemyError as exc:
+            db.rollback()
+            metrics.inc("database_operation_errors_total", operation="write")
+            raise BridgeProcessingError(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                trace_id=trace_id,
+                reason_code=ReplyReasonCode.DATABASE_WRITE_FAILED,
+                processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+                detail="Database write failed while recording paused agent state.",
+            ) from exc
+        metrics.inc("bridge_events_processed_total", status="ignored_paused", reason_code=decision.reason_code.value)
+        metrics.inc("auto_reply_skipped_total", reason_code=decision.reason_code.value)
+        return BridgeEventAck(
+            event_id=event.event_id,
+            status="ignored_paused",
+            trace_id=trace_id,
+            processing_stage=BridgeEventStage.SKIPPED.value,
+            reply_decision=decision,
+            session_id=existing_session.id if existing_session else None,
+        )
 
     normalized = NormalizedInput(
         session_id=existing_session.id if existing_session else None,
@@ -271,112 +601,184 @@ def ingest_bridge_event(
         external_user_id=conv_id,
         message=text,
         metadata={
+            "trace_id": trace_id,
             "source_application": event.source_application,
             "sender_display_name": event.sender_display_name,
             "is_group": event.is_group,
             "event_type": event.event_type,
-            "reply_actions_available": len(event.available_reply_actions) > 0,
+            "reply_actions_available": _has_usable_reply_action(event.available_reply_actions),
+            "suppress_empty_fallback": event.event_type == "notification_posted",
         },
     )
-    agent_resp = orchestrator.handle_turn(normalized)
 
-    bridge_repo.record_processed_event(
-        idempotency_key=idem_key,
-        device_id=device.id,
-        event_type=event.event_type,
-        status="processed",
-        session_id=agent_resp.session_id,
-    )
+    try:
+        agent_resp = orchestrator.handle_turn(normalized)
+    except LLMProviderError as exc:
+        db.rollback()
+        reason = ReplyReasonCode(exc.error_category.value)
+        stage = (
+            BridgeEventStage.RETRYABLE_FAILURE.value
+            if exc.retryable
+            else BridgeEventStage.PERMANENT_FAILURE.value
+        )
+        metrics.inc("bridge_events_failed_total", reason_code=reason.value)
+        logger.error(
+            "AI provider failure during bridge event processing",
+            extra={
+                "extra_fields": {
+                    "trace_id": trace_id,
+                    "device_id": device.id[:8],
+                    "conversation_ref": conv_ref,
+                    "stage": stage,
+                    "reason_code": reason.value,
+                    "exception_type": exc.__class__.__name__,
+                }
+            },
+        )
+        try:
+            SessionRepository(db).record_audit(
+                event_type="bridge_ai_failure",
+                status="failed",
+                session_id=existing_session.id if existing_session else None,
+                actor="bridge",
+                detail_json={
+                    "trace_id": trace_id,
+                    "device_id": device.id,
+                    "reason_code": reason.value,
+                    "retryable": exc.retryable,
+                },
+            )
+        except SQLAlchemyError:
+            db.rollback()
+        raise BridgeProcessingError(
+            status_code=exc.status_code,
+            trace_id=trace_id,
+            reason_code=reason,
+            processing_stage=stage,
+            detail=str(exc),
+        ) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        metrics.inc("database_operation_errors_total", operation="write")
+        metrics.inc("bridge_events_failed_total", reason_code=ReplyReasonCode.DATABASE_WRITE_FAILED.value)
+        logger.error(
+            "Database failure during agent orchestrator turn",
+            extra={
+                "extra_fields": {
+                    "trace_id": trace_id,
+                    "device_id": device.id[:8],
+                    "conversation_ref": conv_ref,
+                    "reason_code": ReplyReasonCode.DATABASE_WRITE_FAILED.value,
+                    "exception_type": exc.__class__.__name__,
+                }
+            },
+        )
+        raise BridgeProcessingError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            trace_id=trace_id,
+            reason_code=ReplyReasonCode.DATABASE_WRITE_FAILED,
+            processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+            detail="Database error during orchestrator persistence.",
+        ) from exc
 
-    pending_reply_id: str | None = None
-    pending_reply_text: str | None = None
-    pref = db.get(ProductivityPreferenceModel, "owner")
-    agent_paused = pref.agent_paused if pref else False
+    try:
+        decision = _evaluate_reply_policy(
+            db=db,
+            device=device,
+            event=event,
+            conv_id=conv_id,
+            text=text,
+            agent_resp=agent_resp,
+            settings=settings,
+            agent_paused=agent_paused,
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        metrics.inc("database_operation_errors_total", operation="read")
+        metrics.inc("bridge_events_failed_total", reason_code=ReplyReasonCode.DATABASE_READ_FAILED.value)
+        raise BridgeProcessingError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            trace_id=trace_id,
+            reason_code=ReplyReasonCode.DATABASE_READ_FAILED,
+            processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+            detail="Database read failed during reply policy evaluation.",
+        ) from exc
 
-    if (
-        settings.enable_bridge_auto_reply
-        and not agent_paused
-        and conv_id
-        and event.available_reply_actions
-        and agent_resp.reply
-    ):
-        from datetime import datetime, timedelta, timezone
-        from sqlalchemy import desc, select
-        from app.db.models import ContactModel
-        from app.intelligence.contact_resolver import ContactResolver
-        from app.security.policy import evaluate_input_policy
+    should_queue = decision.status == ReplyDecisionStatus.QUEUED and conv_id and agent_resp.reply
+    stage = BridgeEventStage.REPLY_AVAILABLE.value if should_queue else BridgeEventStage.SKIPPED.value
 
-        # Check selective auto-reply policy:
-        # - Group chats: NEVER spam unknown group participants; allow only if the group itself is enabled.
-        # - 1-on-1 DMs: Unknown/unsaved sender ("unresolved") is ALWAYS eligible;
-        #   saved contact ("resolved") is eligible ONLY if contact.auto_reply_enabled is True.
-        sender_allowed = False
-        if event.is_group:
-            res_group = ContactResolver(db).resolve(conv_id, user_id="owner")
-            if res_group.status == "resolved" and res_group.resolved_contact is not None:
-                group_row = db.get(ContactModel, res_group.resolved_contact.id)
-                sender_allowed = bool(group_row and group_row.auto_reply_enabled)
-        else:
-            sender_lookup = event.sender_display_name or conv_id
-            res_contact = ContactResolver(db).resolve(sender_lookup, user_id="owner")
-            if res_contact.status == "unresolved":
-                sender_allowed = True
-            elif res_contact.status == "resolved" and res_contact.resolved_contact is not None:
-                contact_row = db.get(ContactModel, res_contact.resolved_contact.id)
-                sender_allowed = bool(contact_row and contact_row.auto_reply_enabled)
+    try:
+        _, reply_row = bridge_repo.record_event_and_optional_reply(
+            idempotency_key=idem_key,
+            device_id=device.id,
+            event_id=event.event_id,
+            event_type=event.event_type,
+            status="processed",
+            session_id=agent_resp.session_id,
+            trace_id=trace_id,
+            processing_stage=stage,
+            decision_status=decision.status.value,
+            decision_reason_code=decision.reason_code.value,
+            reply_conversation_identifier=conv_id if should_queue else None,
+            reply_text=agent_resp.reply if should_queue else None,
+        )
+    except SQLAlchemyError as exc:
+        db.rollback()
+        metrics.inc("database_operation_errors_total", operation="write")
+        metrics.inc("bridge_events_failed_total", reason_code=ReplyReasonCode.DATABASE_WRITE_FAILED.value)
+        logger.error(
+            "Database write failed persisting bridge event / reply instruction",
+            extra={
+                "extra_fields": {
+                    "trace_id": trace_id,
+                    "device_id": device.id[:8],
+                    "conversation_ref": conv_ref,
+                    "reason_code": ReplyReasonCode.DATABASE_WRITE_FAILED.value,
+                }
+            },
+        )
+        raise BridgeProcessingError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            trace_id=trace_id,
+            reason_code=ReplyReasonCode.DATABASE_WRITE_FAILED,
+            processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+            detail="Database write failed persisting event and reply instruction.",
+        ) from exc
 
-        # Never auto-reply to sensitive OTP/financial/credential triggers
-        sensitive_check = evaluate_input_policy(text, is_untrusted_external=False)
-        if sender_allowed and sensitive_check.allowed:
-            recent_cutoff = datetime.now(timezone.utc) - timedelta(seconds=5)
-            recent_reply = db.scalars(
-                select(ReplyInstructionModel)
-                .where(
-                    ReplyInstructionModel.device_id == device.id,
-                    ReplyInstructionModel.conversation_identifier == conv_id,
-                    ReplyInstructionModel.created_at >= recent_cutoff,
-                )
-                .order_by(desc(ReplyInstructionModel.created_at))
-                .limit(1)
-            ).first()
-
-            echo_cutoff = datetime.now(timezone.utc) - timedelta(seconds=60)
-            last_reply = db.scalars(
-                select(ReplyInstructionModel)
-                .where(
-                    ReplyInstructionModel.device_id == device.id,
-                    ReplyInstructionModel.conversation_identifier == conv_id,
-                    ReplyInstructionModel.created_at >= echo_cutoff,
-                )
-                .order_by(desc(ReplyInstructionModel.created_at))
-                .limit(1)
-            ).first()
-            is_echo = last_reply is not None and last_reply.reply_text.strip() == text
-            if recent_reply is None and not is_echo:
-                reply_row = ReplyInstructionModel(
-                    device_id=device.id,
-                    session_id=agent_resp.session_id,
-                    conversation_identifier=conv_id,
-                    reply_text=agent_resp.reply[:2000],
-                    status="pending",
-                )
-                db.add(reply_row)
-                db.commit()
-                db.refresh(reply_row)
-                pending_reply_id = reply_row.id
-                pending_reply_text = reply_row.reply_text
+    elapsed = time.perf_counter() - started_at
+    metrics.inc("bridge_events_processed_total", status="processed", reason_code=decision.reason_code.value)
+    if reply_row is not None:
+        metrics.inc("auto_reply_queued_total", status="queued", reason_code=decision.reason_code.value)
+    else:
+        metrics.inc("auto_reply_skipped_total", status="skipped", reason_code=decision.reason_code.value)
+    metrics.observe_duration("event_processing_duration_seconds", elapsed, status=decision.status.value)
 
     logger.info(
         "Bridge event processed",
-        extra={"extra_fields": {"device_id": device.id, "session_id": agent_resp.session_id}},
+        extra={
+            "extra_fields": {
+                "trace_id": trace_id,
+                "device_id": device.id[:8],
+                "conversation_ref": conv_ref,
+                "session_id": agent_resp.session_id,
+                "stage": stage,
+                "decision_status": decision.status.value,
+                "reason_code": decision.reason_code.value,
+                "reply_id": reply_row.id if reply_row else None,
+                "duration_ms": round(elapsed * 1000, 1),
+            }
+        },
     )
     return BridgeEventAck(
         event_id=event.event_id,
         status="processed",
+        trace_id=trace_id,
+        processing_stage=stage,
+        reply_decision=decision,
         session_id=agent_resp.session_id,
-        agent_reply_preview=agent_resp.reply[:200],
-        pending_reply_id=pending_reply_id,
-        pending_reply_text=pending_reply_text,
+        agent_reply_preview=agent_resp.reply[:200] if agent_resp.reply else "",
+        pending_reply_id=reply_row.id if reply_row else None,
+        pending_reply_text=reply_row.reply_text if reply_row else None,
         conversation_identifier=conv_id,
     )
 
@@ -398,6 +800,8 @@ def get_pending_replies(
             conversation_identifier=r.conversation_identifier,
             reply_text=r.reply_text,
             created_at=r.created_at,
+            trace_id=r.trace_id,
+            lifecycle_state=r.status,
         )
         for r in rows
     ]
@@ -409,28 +813,64 @@ def report_reply_outcome(
     payload: ReplyOutcomeRequest,
     device: DeviceModel = Depends(require_device_auth),
     db: Session = Depends(get_db),
-) -> dict[str, str]:
-    """Record honest Android RemoteInput execution outcome (accepted / failed / expired)."""
-    updated = BridgeRepository(db).update_reply_outcome(
-        reply_id=reply_id,
-        device_id=device.id,
-        status=payload.status,
-        failure_reason=payload.failure_reason,
-    )
+) -> dict[str, str | None]:
+    """Record honest Android RemoteInput execution outcome with transition validation."""
+    repo = BridgeRepository(db)
+    try:
+        updated = repo.update_reply_outcome(
+            reply_id=reply_id,
+            device_id=device.id,
+            status=payload.status,
+            failure_reason=payload.failure_reason,
+        )
+    except ReplyStateTransitionError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        db.rollback()
+        metrics.inc("database_operation_errors_total", operation="write")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"detail": "Database write failed recording reply outcome.", "reason_code": "DATABASE_WRITE_FAILED"},
+        ) from exc
+
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reply instruction not found.")
+
+    trace_id = updated.trace_id or payload.trace_id
+    metrics.inc("auto_reply_dispatch_attempts_total", status=updated.status)
+    if updated.status in (ReplyInstructionLifecycle.FAILED.value, ReplyInstructionLifecycle.EXPIRED.value):
+        metrics.inc("auto_reply_execution_failures_total", reason_code=ReplyReasonCode.REPLY_EXECUTION_FAILED.value)
+
     SessionRepository(db).record_audit(
         event_type="bridge_reply_outcome",
-        status=payload.status,
+        status=payload.status.lower(),
         session_id=updated.session_id,
         actor="bridge",
         detail_json={
+            "trace_id": trace_id,
             "reply_id": reply_id,
+            "lifecycle_state": updated.status,
             "device_id": device.id,
             "failure_reason": payload.failure_reason,
         },
     )
-    return {"reply_id": reply_id, "status": updated.status}
+    logger.info(
+        "Bridge reply outcome recorded",
+        extra={
+            "extra_fields": {
+                "trace_id": trace_id,
+                "reply_id": reply_id,
+                "lifecycle_state": updated.status,
+                "device_id": device.id[:8],
+            }
+        },
+    )
+    return {
+        "reply_id": reply_id,
+        "status": payload.status.lower(),
+        "lifecycle_state": updated.status,
+        "trace_id": trace_id,
+    }
 
 
 @bridge_router.post("/api/v1/bridge/voice", response_model=VoiceIngestAck, tags=["bridge"])
