@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -77,7 +79,16 @@ class ContactResolver:
         )
 
     @staticmethod
-    def _score_match(query_norm: str, contact: ContactModel) -> float:
+    def _digits(value: str | None) -> str:
+        return re.sub(r"\D", "", value or "")
+
+    @classmethod
+    def _score_match(cls, query_norm: str, contact: ContactModel) -> float:
+        query_digits = cls._digits(query_norm)
+        phone_digits = cls._digits(contact.phone_e164)
+        if len(query_digits) >= 10 and len(phone_digits) >= 10:
+            if query_digits == phone_digits or query_digits[-10:] == phone_digits[-10:]:
+                return 1.0
         if contact.normalized_name == query_norm:
             return 1.0
         aliases = [a.strip().lower() for a in (contact.aliases_json or [])]
@@ -86,8 +97,9 @@ class ContactResolver:
         name_tokens = contact.normalized_name.split()
         if query_norm in name_tokens:
             return 0.9
-        if contact.normalized_name.startswith(query_norm) or any(
-            t.startswith(query_norm) for t in name_tokens
+        if len(query_norm) >= 2 and (
+            contact.normalized_name.startswith(query_norm)
+            or any(t.startswith(query_norm) for t in name_tokens)
         ):
             return 0.75
         return 0.0

@@ -22,7 +22,8 @@ data class RawNotificationSnapshot(
     val isGroupConversation: Boolean,
     val latestSenderName: String?,
     val latestMessageText: String?,
-    val replyActions: List<ReplyActionMetadata>
+    val replyActions: List<ReplyActionMetadata>,
+    val latestMessageTimeMs: Long? = null
 )
 
 object WhatsAppNotificationParser {
@@ -48,6 +49,10 @@ object WhatsAppNotificationParser {
         ) {
             return null
         }
+        // Ignore WhatsApp system alerts, deleted messages, calls, and emoji reactions
+        if (trimmedText != null && isIgnoredSystemOrReactionNotification(trimmedText)) {
+            return null
+        }
         val conversationId = snapshot.conversationTitle?.trim()?.takeIf { it.isNotEmpty() }
             ?: sender
 
@@ -57,12 +62,13 @@ object WhatsAppNotificationParser {
         if (isRedacted) metadata["redacted_or_empty"] = "true"
         if (isVoicePlaceholder) metadata["voice_note_detected"] = "true"
 
+        val messageTimeMs = snapshot.latestMessageTimeMs ?: snapshot.postTimeMs
         val stableEventId = computeStableEventId(
             packageName = snapshot.packageName,
             key = snapshot.notificationKey,
             sender = sender.orEmpty(),
             text = if (isRedacted) "" else trimmedText.orEmpty(),
-            postTimeMs = snapshot.postTimeMs
+            postTimeMs = messageTimeMs
         )
 
         return NormalizedBridgeEvent(
@@ -91,7 +97,7 @@ object WhatsAppNotificationParser {
         val convTitle = extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
         val isGroup = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
 
-        val (latestSender, latestMsg) = extractLatestMessagingStyleEntry(extras)
+        val (latestSender, latestMsg, latestTimeMs) = extractLatestMessagingStyleEntry(extras)
 
         val replyActions = (notification.actions ?: emptyArray()).mapIndexedNotNull { idx, action ->
             val remoteInputs = action.remoteInputs
@@ -118,20 +124,21 @@ object WhatsAppNotificationParser {
             isGroupConversation = isGroup,
             latestSenderName = latestSender,
             latestMessageText = latestMsg,
-            replyActions = replyActions
+            replyActions = replyActions,
+            latestMessageTimeMs = latestTimeMs
         )
     }
 
     @Suppress("DEPRECATION")
-    private fun extractLatestMessagingStyleEntry(extras: Bundle): Pair<String?, String?> {
+    private fun extractLatestMessagingStyleEntry(extras: Bundle): Triple<String?, String?, Long?> {
         val parcelables: Array<Parcelable>? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             extras.getParcelableArray(Notification.EXTRA_MESSAGES, Parcelable::class.java)
         } else {
             extras.getParcelableArray(Notification.EXTRA_MESSAGES)
         }
-        if (parcelables.isNullOrEmpty()) return null to null
+        if (parcelables.isNullOrEmpty()) return Triple(null, null, null)
 
-        val last = parcelables.lastOrNull() as? Bundle ?: return null to null
+        val last = parcelables.lastOrNull() as? Bundle ?: return Triple(null, null, null)
         val text = last.getCharSequence("text")?.toString()
         val sender = last.getCharSequence("sender")?.toString()
             ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -139,7 +146,31 @@ object WhatsAppNotificationParser {
             } else {
                 null
             }
-        return sender to text
+        val msgTime = last.getLong("time", 0L).takeIf { it > 0L }
+        return Triple(sender, text, msgTime)
+    }
+
+    internal fun isIgnoredSystemOrReactionNotification(text: String): Boolean {
+        val lower = text.trim().lowercase()
+        if (lower in setOf(
+                "checking for new messages",
+                "checking for new calls",
+                "ongoing voice call",
+                "ongoing video call",
+                "incoming voice call",
+                "incoming video call",
+                "missed voice call",
+                "missed video call",
+                "this message was deleted",
+                "you deleted this message",
+                "waiting for this message",
+                "backup in progress",
+                "finished backup"
+            )
+        ) {
+            return true
+        }
+        return lower.startsWith("reacted ") && lower.contains(" to ")
     }
 
     internal fun isGenericRedactedPlaceholder(text: String): Boolean {
@@ -161,10 +192,9 @@ object WhatsAppNotificationParser {
         text: String,
         postTimeMs: Long
     ): String {
-        // Use 5-minute bucket instead of exact millisecond postTimeMs so WhatsApp notification
-        // re-posts of the exact same message produce the same deduplication eventId.
-        val timeBucket = postTimeMs / 300_000L
-        val raw = "$packageName|$key|$sender|$text|$timeBucket"
+        // Key by exact message timestamp so WhatsApp re-posts deduplicate cleanly,
+        // while a user repeating short words ("Okay", "Yes", "Hii") seconds later gets a new eventId.
+        val raw = "$packageName|$key|$sender|$text|$postTimeMs"
         val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }.take(40)
     }

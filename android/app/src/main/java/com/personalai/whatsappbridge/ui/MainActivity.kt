@@ -9,6 +9,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.service.notification.NotificationListenerService
 import android.widget.Button
 import android.widget.EditText
 import android.widget.TextView
@@ -111,6 +112,18 @@ class MainActivity : AppCompatActivity() {
             IntentFilter(BridgeConfig.ACTION_LISTENER_STATE_CHANGED),
             ContextCompat.RECEIVER_NOT_EXPORTED
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            isNotificationServiceEnabled() &&
+            !WhatsAppNotificationListenerService.listenerConnectedState
+        ) {
+            try {
+                NotificationListenerService.requestRebind(
+                    ComponentName(this, WhatsAppNotificationListenerService::class.java)
+                )
+            } catch (_: Throwable) {
+                // Ignore if OS restricts rebind
+            }
+        }
         refreshUiState()
     }
 

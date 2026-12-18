@@ -244,6 +244,11 @@ def ingest_bridge_event(
         "ongoing video call",
         "incoming voice call",
         "incoming video call",
+        "missed voice call",
+        "missed video call",
+        "this message was deleted",
+        "you deleted this message",
+        "waiting for this message",
     }
     if event.is_redacted or not text or text.lower() in _system_texts:
         bridge_repo.record_processed_event(
@@ -302,16 +307,23 @@ def ingest_bridge_event(
         from app.security.policy import evaluate_input_policy
 
         # Check selective auto-reply policy:
-        # - Unknown/unsaved sender ("unresolved"): ALWAYS eligible for Garvit auto-reply.
-        # - Saved contact ("resolved"): eligible ONLY if contact.auto_reply_enabled is True.
-        sender_lookup = event.sender_display_name or conv_id
-        res_contact = ContactResolver(db).resolve(sender_lookup, user_id="owner")
+        # - Group chats: NEVER spam unknown group participants; allow only if the group itself is enabled.
+        # - 1-on-1 DMs: Unknown/unsaved sender ("unresolved") is ALWAYS eligible;
+        #   saved contact ("resolved") is eligible ONLY if contact.auto_reply_enabled is True.
         sender_allowed = False
-        if res_contact.status == "unresolved":
-            sender_allowed = True
-        elif res_contact.status == "resolved" and res_contact.resolved_contact is not None:
-            contact_row = db.get(ContactModel, res_contact.resolved_contact.id)
-            sender_allowed = bool(contact_row and contact_row.auto_reply_enabled)
+        if event.is_group:
+            res_group = ContactResolver(db).resolve(conv_id, user_id="owner")
+            if res_group.status == "resolved" and res_group.resolved_contact is not None:
+                group_row = db.get(ContactModel, res_group.resolved_contact.id)
+                sender_allowed = bool(group_row and group_row.auto_reply_enabled)
+        else:
+            sender_lookup = event.sender_display_name or conv_id
+            res_contact = ContactResolver(db).resolve(sender_lookup, user_id="owner")
+            if res_contact.status == "unresolved":
+                sender_allowed = True
+            elif res_contact.status == "resolved" and res_contact.resolved_contact is not None:
+                contact_row = db.get(ContactModel, res_contact.resolved_contact.id)
+                sender_allowed = bool(contact_row and contact_row.auto_reply_enabled)
 
         # Never auto-reply to sensitive OTP/financial/credential triggers
         sensitive_check = evaluate_input_policy(text, is_untrusted_external=False)

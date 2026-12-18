@@ -162,6 +162,112 @@ def test_garvit_intro_first_turn_only_and_selective_contact_control(db_url: str)
         assert r_otp.json()["pending_reply_id"] is None
 
 
+def test_real_world_edge_cases_phone_match_groups_and_system_filters(db_url: str) -> None:
+    """Covers random numbers, phone_e164 contact matching, group spam prevention, and system filter."""
+    settings = Settings(
+        app_env="test",
+        agent_api_token=TEST_API_TOKEN,
+        database_url=db_url,
+        enable_bridge_auto_reply=True,
+    )
+    app = create_app(settings_override=settings)
+    admin_headers = {"Authorization": f"Bearer {TEST_API_TOKEN}"}
+    stub = RecordingStubLLMProvider(
+        [
+            LLMResult(content="Group message noted."),
+            LLMResult(content="Phone contact reply!"),
+            LLMResult(content="Group enabled reply!"),
+        ]
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: stub
+
+    with TestClient(app) as tc:
+        dev_id, dev_token = _pair_test_device(tc)
+        dev_headers = {"X-Device-Id": dev_id, "Authorization": f"Bearer {dev_token}"}
+
+        # 1. Group chat with random unknown sender -> MUST NOT auto-reply (no group spam)
+        r_grp = tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json={
+                "event_id": "grp-1",
+                "device_id": dev_id,
+                "source_application": "com.whatsapp",
+                "conversation_identifier": "SYBMS Sem 4 Group",
+                "sender_display_name": "+91 90000 11111",
+                "message_text": "Good morning everyone",
+                "event_timestamp": datetime.now(timezone.utc).isoformat(),
+                "is_group": True,
+                "available_reply_actions": [{"action_key": "action_0", "title": "Reply"}],
+            },
+        )
+        assert r_grp.status_code == 200
+        assert r_grp.json()["pending_reply_id"] is None
+
+        # 2. Saved contact by phone_e164 with auto_reply_enabled=False -> blocked even when WhatsApp shows formatted number
+        c_phone = tc.post(
+            "/api/v1/contacts",
+            headers=admin_headers,
+            json={"display_name": "Mom", "phone_e164": "+919930081720", "auto_reply_enabled": False},
+        )
+        assert c_phone.status_code == 200
+        mom_id = c_phone.json()["id"]
+
+        r_mom_off = tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json={
+                "event_id": "mom-off",
+                "device_id": dev_id,
+                "source_application": "com.whatsapp",
+                "conversation_identifier": "+91 99300 81720",
+                "sender_display_name": "+91 99300 81720",
+                "message_text": "Khana khaya?",
+                "event_timestamp": datetime.now(timezone.utc).isoformat(),
+                "available_reply_actions": [{"action_key": "action_0", "title": "Reply"}],
+            },
+        )
+        assert r_mom_off.status_code == 200
+        assert r_mom_off.json()["pending_reply_id"] is None
+
+        # Enable Mom -> now phone_e164 formatted WhatsApp notification replies cleanly
+        assert tc.patch(f"/api/v1/contacts/{mom_id}/auto-reply?enabled=true", headers=admin_headers).status_code == 200
+        r_mom_on = tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json={
+                "event_id": "mom-on",
+                "device_id": dev_id,
+                "source_application": "com.whatsapp",
+                "conversation_identifier": "+91 99300 81720",
+                "sender_display_name": "+91 99300 81720",
+                "message_text": "Reply karo?",
+                "event_timestamp": datetime.now(timezone.utc).isoformat(),
+                "available_reply_actions": [{"action_key": "action_0", "title": "Reply"}],
+            },
+        )
+        assert r_mom_on.status_code == 200
+        assert r_mom_on.json()["pending_reply_id"] is not None
+
+        # 3. Missed call / deleted message alerts -> ignored_non_text
+        r_sys = tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json={
+                "event_id": "sys-missed",
+                "device_id": dev_id,
+                "source_application": "com.whatsapp",
+                "conversation_identifier": "+91 99300 81720",
+                "sender_display_name": "+91 99300 81720",
+                "message_text": "Missed voice call",
+                "event_timestamp": datetime.now(timezone.utc).isoformat(),
+                "available_reply_actions": [],
+            },
+        )
+        assert r_sys.status_code == 200
+        assert r_sys.json()["status"] == "ignored_non_text"
+
+
 def _has_live_sarvam() -> bool:
     s = Settings()
     return bool(s.sarvam_api_key.get_secret_value().strip())

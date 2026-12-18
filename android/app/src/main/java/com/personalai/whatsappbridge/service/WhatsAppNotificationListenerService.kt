@@ -1,6 +1,8 @@
 package com.personalai.whatsappbridge.service
 
+import android.content.ComponentName
 import android.content.Intent
+import android.os.Build
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import android.util.Log
@@ -33,6 +35,13 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
         listenerConnectedState = false
         Log.i(TAG, "NotificationListener disconnected")
         sendBroadcast(Intent(BridgeConfig.ACTION_LISTENER_STATE_CHANGED).setPackage(packageName))
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            try {
+                requestRebind(ComponentName(this, WhatsAppNotificationListenerService::class.java))
+            } catch (_: Throwable) {
+                // Ignore if OS revokes permission
+            }
+        }
         super.onListenerDisconnected()
     }
 

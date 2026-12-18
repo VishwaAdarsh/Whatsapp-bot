@@ -4,6 +4,7 @@ import com.personalai.whatsappbridge.config.BridgeConfig
 import com.personalai.whatsappbridge.model.ReplyActionMetadata
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -162,5 +163,55 @@ class WhatsAppNotificationParserTest {
         assertTrue(BridgeConfig.isValidHttpsUrl("https://agent.example.com"))
         assertFalse(BridgeConfig.isValidHttpsUrl("http://agent.example.com"))
         assertFalse(BridgeConfig.isValidHttpsUrl("https://"))
+    }
+
+    @Test
+    fun `repeated short messages seconds apart get distinct event ids`() {
+        val s1 = RawNotificationSnapshot(
+            packageName = "com.whatsapp",
+            notificationKey = "0|com.whatsapp|555",
+            postTimeMs = 1700000000000L,
+            isGroupSummary = false,
+            title = "+91 99300 81720",
+            text = "Okay",
+            conversationTitle = "+91 99300 81720",
+            isGroupConversation = false,
+            latestSenderName = "+91 99300 81720",
+            latestMessageText = "Okay",
+            replyActions = listOf(ReplyActionMetadata("action_0", "Reply", true)),
+            latestMessageTimeMs = 1700000001000L
+        )
+        val s2 = s1.copy(postTimeMs = 1700000010000L, latestMessageTimeMs = 1700000010000L)
+        val e1 = WhatsAppNotificationParser.parseSnapshot(s1, "dev-1")
+        val e2 = WhatsAppNotificationParser.parseSnapshot(s2, "dev-1")
+        assertNotNull(e1)
+        assertNotNull(e2)
+        assertNotEquals(e1!!.eventId, e2!!.eventId)
+    }
+
+    @Test
+    fun `ignores whatsapp system status alerts and emoji reactions`() {
+        for (txt in listOf(
+            "Checking for new messages",
+            "Ongoing voice call",
+            "Missed voice call",
+            "This message was deleted",
+            "Reacted 👍 to \"Hii\""
+        )) {
+            val snap = RawNotificationSnapshot(
+                packageName = "com.whatsapp",
+                notificationKey = "0|com.whatsapp|sys",
+                postTimeMs = 1700000000000L,
+                isGroupSummary = false,
+                title = "Adarsh",
+                text = txt,
+                conversationTitle = "Adarsh",
+                isGroupConversation = false,
+                latestSenderName = "Adarsh",
+                latestMessageText = txt,
+                replyActions = emptyList()
+            )
+            assertNull("Expected null for '$txt'", WhatsAppNotificationParser.parseSnapshot(snap, "dev-1"))
+        }
     }
 }
