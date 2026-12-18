@@ -11,6 +11,7 @@ import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import com.personalai.whatsappbridge.model.DeviceCredentials
 import com.personalai.whatsappbridge.network.BridgeApiClient
 import com.personalai.whatsappbridge.reply.RemoteInputReplyExecutor
 import com.personalai.whatsappbridge.security.DeviceCredentialStore
@@ -33,38 +34,85 @@ class EventDeliveryWorker(
         }
         val creds = store.loadCredentials() ?: return Result.retry()
 
-        val client = BridgeApiClient()
-        val response = client.sendEvent(creds, eventJson)
-        if (response.ok) {
-            val data = response.data
-            val replyId = data?.optString("pending_reply_id").orEmpty()
-            val replyText = data?.optString("pending_reply_text").orEmpty()
-            val convId = data?.optString("conversation_identifier").orEmpty()
-            if (replyId.isNotEmpty() && replyText.isNotEmpty() && convId.isNotEmpty()) {
-                val dispatch = RemoteInputReplyExecutor.executeReply(
-                    context = applicationContext,
-                    conversationIdentifier = convId,
-                    replyText = replyText
-                )
-                client.reportReplyOutcome(
-                    creds = creds,
-                    replyId = replyId,
-                    status = dispatch.status,
-                    failureReason = dispatch.failureReason
-                )
-            }
-            return Result.success()
-        }
-        // Retry on transient network errors (0) or server/5xx errors; fail on 4xx client/auth errors
-        return if (response.code == 0 || response.code >= 500) {
-            Result.retry()
-        } else {
-            Result.failure()
+        val outcome = deliverNow(applicationContext, creds, eventJson)
+        return when (outcome) {
+            DeliveryOutcome.DONE -> Result.success()
+            DeliveryOutcome.RETRY -> Result.retry()
+            DeliveryOutcome.FAILED -> Result.failure()
         }
     }
 
+    enum class DeliveryOutcome { DONE, RETRY, FAILED }
+
     companion object {
         private const val KEY_EVENT_JSON = "event_json"
+
+        private fun optNonNull(obj: org.json.JSONObject?, key: String): String {
+            if (obj == null || obj.isNull(key)) return ""
+            return obj.optString(key).orEmpty()
+        }
+
+        fun deliverNow(context: Context, creds: DeviceCredentials, eventJson: String): DeliveryOutcome {
+            val client = BridgeApiClient()
+            val response = client.sendEvent(creds, eventJson)
+            if (response.ok) {
+                val data = response.data
+                val replyId = optNonNull(data, "pending_reply_id")
+                val replyText = optNonNull(data, "pending_reply_text")
+                val convId = optNonNull(data, "conversation_identifier")
+                if (replyId.isNotEmpty() && replyText.isNotEmpty() && convId.isNotEmpty()) {
+                    executeAndReport(context, client, creds, replyId, convId, replyText)
+                }
+                drainPendingReplies(context, client, creds, excludeReplyId = replyId)
+                return DeliveryOutcome.DONE
+            }
+            return if (response.code == 0 || response.code >= 500) {
+                DeliveryOutcome.RETRY
+            } else {
+                DeliveryOutcome.FAILED
+            }
+        }
+
+        private fun executeAndReport(
+            context: Context,
+            client: BridgeApiClient,
+            creds: DeviceCredentials,
+            replyId: String,
+            convId: String,
+            replyText: String
+        ) {
+            val dispatch = RemoteInputReplyExecutor.executeReply(
+                context = context,
+                conversationIdentifier = convId,
+                replyText = replyText
+            )
+            client.reportReplyOutcome(
+                creds = creds,
+                replyId = replyId,
+                status = dispatch.status,
+                failureReason = dispatch.failureReason
+            )
+        }
+
+        private fun drainPendingReplies(
+            context: Context,
+            client: BridgeApiClient,
+            creds: DeviceCredentials,
+            excludeReplyId: String
+        ) {
+            val pending = client.fetchPendingReplies(creds)
+            val arr = pending.data ?: return
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val rid = item.optString("reply_id").orEmpty()
+                val conv = item.optString("conversation_identifier").orEmpty()
+                val text = item.optString("reply_text").orEmpty()
+                if (rid.isEmpty() || rid == excludeReplyId || conv.isEmpty() || text.isEmpty()) continue
+                if (RemoteInputReplyExecutor.hasActiveReplyTarget(conv)) {
+                    executeAndReport(context, client, creds, rid, conv, text)
+                }
+            }
+        }
 
         fun enqueue(context: Context, eventId: String, eventJson: String) {
             val constraints = Constraints.Builder()

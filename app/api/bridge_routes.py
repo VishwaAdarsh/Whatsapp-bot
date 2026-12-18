@@ -195,10 +195,36 @@ def ingest_bridge_event(
     idem_key = f"{device.id}:{event.event_id}"
     existing = bridge_repo.get_processed_event(idem_key)
     if existing is not None:
+        pending_id: str | None = None
+        pending_text: str | None = None
+        pending_conv: str | None = None
+        if existing.session_id:
+            from datetime import datetime, timedelta, timezone
+            from sqlalchemy import desc, select
+
+            cutoff = datetime.now(timezone.utc) - timedelta(minutes=15)
+            pending_row = db.scalars(
+                select(ReplyInstructionModel)
+                .where(
+                    ReplyInstructionModel.device_id == device.id,
+                    ReplyInstructionModel.session_id == existing.session_id,
+                    ReplyInstructionModel.status == "pending",
+                    ReplyInstructionModel.created_at >= cutoff,
+                )
+                .order_by(desc(ReplyInstructionModel.created_at))
+                .limit(1)
+            ).first()
+            if pending_row is not None:
+                pending_id = pending_row.id
+                pending_text = pending_row.reply_text
+                pending_conv = pending_row.conversation_identifier
         return BridgeEventAck(
             event_id=event.event_id,
             status="duplicate",
             session_id=existing.session_id,
+            pending_reply_id=pending_id,
+            pending_reply_text=pending_text,
+            conversation_identifier=pending_conv,
         )
 
     if device.is_paused:

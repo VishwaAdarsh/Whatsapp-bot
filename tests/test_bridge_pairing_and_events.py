@@ -301,3 +301,24 @@ def test_bridge_opt_in_auto_reply_queues_pending_reply(db_url: str) -> None:
         assert body["pending_reply_id"] is not None
         assert "madad" in body["pending_reply_text"]
         assert body["conversation_identifier"] == "Adarsh"
+
+        # Duplicate retry before reply outcome is reported must still recover pending reply
+        dup = tc.post(
+            "/api/v1/bridge/events",
+            headers=headers,
+            json={
+                "event_id": "evt-reply-1",
+                "device_id": device_id,
+                "source_application": "com.whatsapp",
+                "conversation_identifier": "Adarsh",
+                "sender_display_name": "Adarsh",
+                "message_text": "Hello",
+                "event_timestamp": datetime.now(timezone.utc).isoformat(),
+                "available_reply_actions": [{"action_key": "action_0", "title": "Reply"}],
+            },
+        )
+        assert dup.status_code == 200
+        dup_body = dup.json()
+        assert dup_body["status"] == "duplicate"
+        assert dup_body["pending_reply_id"] == body["pending_reply_id"]
+        assert dup_body["pending_reply_text"] == body["pending_reply_text"]

@@ -9,6 +9,7 @@ import com.personalai.whatsappbridge.parser.WhatsAppNotificationParser
 import com.personalai.whatsappbridge.reply.RemoteInputReplyExecutor
 import com.personalai.whatsappbridge.security.DeviceCredentialStore
 import com.personalai.whatsappbridge.worker.EventDeliveryWorker
+import java.util.concurrent.Executors
 
 /**
  * Listens for WhatsApp notifications when explicitly authorized by the user.
@@ -61,12 +62,19 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
             return
         }
 
-        // Enqueue for persistent, idempotent delivery (never log message text)
-        EventDeliveryWorker.enqueue(
-            context = applicationContext,
-            eventId = event.eventId,
-            eventJson = event.toJson().toString()
-        )
+        // Deliver immediately off the main thread; fall back to WorkManager only if transient network/server error
+        val appCtx = applicationContext
+        val payloadStr = event.toJson().toString()
+        deliveryExecutor.execute {
+            val outcome = EventDeliveryWorker.deliverNow(appCtx, creds, payloadStr)
+            if (outcome == EventDeliveryWorker.DeliveryOutcome.RETRY) {
+                EventDeliveryWorker.enqueue(
+                    context = appCtx,
+                    eventId = event.eventId,
+                    eventJson = payloadStr
+                )
+            }
+        }
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
@@ -78,6 +86,7 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
 
     companion object {
         private const val TAG = "WhatsAppBridgeListener"
+        private val deliveryExecutor = Executors.newCachedThreadPool()
 
         @Volatile
         var listenerConnectedState: Boolean = false

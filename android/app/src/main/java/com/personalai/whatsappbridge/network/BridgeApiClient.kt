@@ -8,6 +8,7 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
@@ -122,6 +123,21 @@ class BridgeApiClient {
             .post(body.toString().toRequestBody(jsonMediaType))
             .build()
         return executeJson(req)
+    }
+
+    fun fetchPendingReplies(creds: DeviceCredentials): ApiResult<JSONArray> {
+        val req = authenticatedRequest(creds, "/api/v1/bridge/replies/pending").get().build()
+        return try {
+            client.newCall(req).execute().use { resp ->
+                val raw = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    return ApiResult(false, resp.code, error = "HTTP ${resp.code}")
+                }
+                ApiResult(true, resp.code, data = if (raw.isNotEmpty()) JSONArray(raw) else JSONArray())
+            }
+        } catch (exc: Exception) {
+            ApiResult(false, 0, error = "Network error: ${exc.javaClass.simpleName}")
+        }
     }
 
     private fun authenticatedRequest(creds: DeviceCredentials, path: String): Request.Builder {
