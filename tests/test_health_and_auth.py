@@ -15,6 +15,8 @@ def test_health_endpoint(client: TestClient) -> None:
     body = resp.json()
     assert body["status"] == "ok"
     assert body["database_connected"] is True
+    head_resp = client.head("/health")
+    assert head_resp.status_code == 200
 
 
 def test_protected_endpoints_reject_missing_and_invalid_token(client: TestClient) -> None:

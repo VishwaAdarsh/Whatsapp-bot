@@ -31,7 +31,7 @@ from app.schemas.intelligence import (
 router = APIRouter()
 
 
-@router.get("/health", tags=["system"])
+@router.api_route("/health", methods=["GET", "HEAD"], tags=["system"])
 def health_check(request: Request) -> dict[str, object]:
     """Liveness and database connectivity check."""
     db_ok = check_database_connection(request.app.state.engine)
