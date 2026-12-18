@@ -174,9 +174,17 @@ class AgentOrchestrator:
             if contact_resolution.resolved_contact is not None:
                 resolved_contact_id = contact_resolution.resolved_contact.id
 
-        # 5. Long-term memory retrieval (bounded & user-isolated)
+        welcome_intro = (
+            self._get_welcome_intro(payload.user_id)
+            if (is_untrusted_external and self._intel_repo is not None)
+            else None
+        )
+        is_first_external_reply = is_untrusted_external and not any(m.role == "assistant" for m in history)
+        deterministic_welcome = welcome_intro if (is_first_external_reply and welcome_intro) else None
+
+        # 5. Long-term memory retrieval (skip when Turn 1 welcome intro is deterministic)
         retrieved_memories = []
-        if self._memory_service is not None:
+        if self._memory_service is not None and deterministic_welcome is None:
             retrieved_memories = self._memory_service.retrieve_relevant(
                 query=payload.message,
                 user_id=payload.user_id,
@@ -199,14 +207,8 @@ class AgentOrchestrator:
         used_model = self._llm.model_name
         used_provider = self._llm.provider_name
         final_reply: str | None = prod_outcome.direct_reply
-        welcome_intro = (
-            self._get_welcome_intro(payload.user_id)
-            if (is_untrusted_external and self._intel_repo is not None)
-            else None
-        )
-        is_first_external_reply = is_untrusted_external and not any(m.role == "assistant" for m in history)
-        if final_reply is None and is_first_external_reply and welcome_intro:
-            final_reply = welcome_intro
+        if final_reply is None and deterministic_welcome is not None:
+            final_reply = deterministic_welcome
 
         if final_reply is None:
             llm_messages = self._build_llm_messages(

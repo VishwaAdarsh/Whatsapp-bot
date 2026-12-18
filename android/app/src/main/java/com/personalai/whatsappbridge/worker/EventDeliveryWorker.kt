@@ -47,6 +47,10 @@ class EventDeliveryWorker(
     companion object {
         private const val KEY_EVENT_JSON = "event_json"
 
+        @Volatile
+        var lastActivitySummary: String = "No events processed in this session yet."
+            private set
+
         private fun optNonNull(obj: org.json.JSONObject?, key: String): String {
             if (obj == null || obj.isNull(key)) return ""
             return obj.optString(key).orEmpty()
@@ -57,15 +61,20 @@ class EventDeliveryWorker(
             val response = client.sendEvent(creds, eventJson)
             if (response.ok) {
                 val data = response.data
+                val evtStatus = optNonNull(data, "status").ifEmpty { "ok" }
                 val replyId = optNonNull(data, "pending_reply_id")
                 val replyText = optNonNull(data, "pending_reply_text")
                 val convId = optNonNull(data, "conversation_identifier")
                 if (replyId.isNotEmpty() && replyText.isNotEmpty() && convId.isNotEmpty()) {
-                    executeAndReport(context, client, creds, replyId, convId, replyText)
+                    val dispatchStatus = executeAndReport(context, client, creds, replyId, convId, replyText)
+                    lastActivitySummary = "Event: $evtStatus | Reply: $dispatchStatus"
+                } else {
+                    lastActivitySummary = "Event: $evtStatus | No auto-reply queued"
                 }
                 drainPendingReplies(context, client, creds, excludeReplyId = replyId)
                 return DeliveryOutcome.DONE
             }
+            lastActivitySummary = "Backend delivery failed (HTTP ${response.code}): ${response.error ?: "error"}"
             return if (response.code == 0 || response.code >= 500) {
                 DeliveryOutcome.RETRY
             } else {
@@ -80,7 +89,7 @@ class EventDeliveryWorker(
             replyId: String,
             convId: String,
             replyText: String
-        ) {
+        ): String {
             val dispatch = RemoteInputReplyExecutor.executeReply(
                 context = context,
                 conversationIdentifier = convId,
@@ -92,6 +101,7 @@ class EventDeliveryWorker(
                 status = dispatch.status,
                 failureReason = dispatch.failureReason
             )
+            return dispatch.status
         }
 
         private fun drainPendingReplies(

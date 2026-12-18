@@ -87,7 +87,10 @@ class BridgeRepository:
         return self._db.get(DeviceModel, device_id)
 
     def touch_device(self, device: DeviceModel) -> None:
-        device.last_seen_at = _utcnow()
+        now = _utcnow()
+        if device.last_seen_at is not None and (now - _ensure_utc(device.last_seen_at)) < timedelta(seconds=60):
+            return
+        device.last_seen_at = now
         self._db.commit()
 
     def set_device_paused(self, device: DeviceModel, paused: bool) -> DeviceModel:

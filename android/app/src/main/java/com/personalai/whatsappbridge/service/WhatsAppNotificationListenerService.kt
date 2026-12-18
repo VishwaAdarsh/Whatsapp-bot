@@ -62,12 +62,20 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
             return
         }
 
-        // Deliver immediately off the main thread; fall back to WorkManager only if transient network/server error
+        // Deliver immediately off the main thread; fall back to WorkManager on exception or transient error
         val appCtx = applicationContext
         val payloadStr = event.toJson().toString()
         deliveryExecutor.execute {
-            val outcome = EventDeliveryWorker.deliverNow(appCtx, creds, payloadStr)
-            if (outcome == EventDeliveryWorker.DeliveryOutcome.RETRY) {
+            try {
+                val outcome = EventDeliveryWorker.deliverNow(appCtx, creds, payloadStr)
+                if (outcome == EventDeliveryWorker.DeliveryOutcome.RETRY) {
+                    EventDeliveryWorker.enqueue(
+                        context = appCtx,
+                        eventId = event.eventId,
+                        eventJson = payloadStr
+                    )
+                }
+            } catch (_: Throwable) {
                 EventDeliveryWorker.enqueue(
                     context = appCtx,
                     eventId = event.eventId,

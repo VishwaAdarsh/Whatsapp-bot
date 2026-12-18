@@ -20,6 +20,7 @@ import com.personalai.whatsappbridge.config.BridgeConfig
 import com.personalai.whatsappbridge.network.BridgeApiClient
 import com.personalai.whatsappbridge.security.DeviceCredentialStore
 import com.personalai.whatsappbridge.service.WhatsAppNotificationListenerService
+import com.personalai.whatsappbridge.worker.EventDeliveryWorker
 import java.util.concurrent.Executors
 
 /**
@@ -136,7 +137,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         switchPauseBridge.isChecked = store.isPaused()
-        txtDiagnostics.text = "OS: Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})"
+        txtDiagnostics.text = "OS: Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})\n${EventDeliveryWorker.lastActivitySummary}"
     }
 
     private fun performPairing() {

@@ -107,7 +107,6 @@ object RemoteInputReplyExecutor {
 
         return try {
             target.actionIntent.send(context, 0, fillInIntent)
-            cache.remove(conversationIdentifier)
             recentReplies[conversationIdentifier] = LastSentReply(
                 replyText = replyText,
                 sentAtMs = System.currentTimeMillis()

@@ -123,7 +123,13 @@ class IntentClassifier:
 
         try:
             data = json.loads(cleaned)
-            return IntentClassificationResult.model_validate(data)
+            try:
+                return IntentClassificationResult.model_validate(data)
+            except ValidationError:
+                if isinstance(data, dict) and data.get("memory_candidate") is not None:
+                    data = {**data, "memory_candidate": None}
+                    return IntentClassificationResult.model_validate(data)
+                raise
         except (json.JSONDecodeError, ValidationError):
             return IntentClassificationResult(
                 intent=IntentCategory.AMBIGUOUS_REQUEST,
