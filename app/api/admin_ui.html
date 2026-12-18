@@ -78,13 +78,32 @@
         </h2>
         <div class="row">
           <button class="warn" id="pauseBtn" onclick="togglePause()">Pause Agent</button>
+          <button class="secondary" onclick="resetSessions()">Reset Chat Sessions</button>
           <button class="secondary" onclick="loadOverview()">Refresh</button>
           <button class="secondary" onclick="logout()">Lock</button>
         </div>
+        <div id="statusMsg" class="msg"></div>
       </div>
 
       <div class="card">
-        <h2>2. Current Situation (Live Status for Garvit)</h2>
+        <h2>2. First-Message Welcome Intro (Auto-sent on 1st msg of every chat)</h2>
+        <div id="activeWelcomeBox" class="item-meta" style="white-space:pre-line; margin-bottom:8px;">No custom first-message intro set (using default).</div>
+        <label for="welcomeInput">Exact Welcome Text (sent on Turn 1 of any new conversation)</label>
+        <textarea id="welcomeInput" placeholder="Paste your exact Welcome Intro text here..."></textarea>
+        <div class="row" style="margin-bottom:8px;">
+          <button onclick="saveWelcomeText()">Save Welcome Text</button>
+          <button class="danger" onclick="clearWelcome()">Clear Welcome Intro</button>
+        </div>
+        <label for="welcomePdfFile">Or upload a PDF to set as First-Message Welcome Intro:</label>
+        <div class="row">
+          <input type="file" id="welcomePdfFile" accept=".pdf,application/pdf" style="color:var(--muted);" />
+          <button onclick="uploadWelcomePdf()">Set PDF as Welcome Intro</button>
+        </div>
+        <div id="welcomeMsg" class="msg"></div>
+      </div>
+
+      <div class="card">
+        <h2>3. Current Situation (Live Status for Assistant)</h2>
         <div id="activeSituationBox" class="item-meta">No active situation set.</div>
         <label for="situationInput">What is your current situation?</label>
         <textarea id="situationInput" placeholder="e.g., Aaj main college me 4 PM tak busy hoon, shaam 5 baje ke baad reply karungi."></textarea>
@@ -177,6 +196,13 @@
         pill.className = "pill" + (isPaused ? " paused" : "");
         document.getElementById("pauseBtn").textContent = isPaused ? "Resume Agent" : "Pause Agent";
 
+        const wBox = document.getElementById("activeWelcomeBox");
+        if (data.welcome_intro) {
+          wBox.textContent = "Active Intro:\n" + data.welcome_intro.content.replace(/^FIRST_MESSAGE_INTRO:\s*/, "");
+        } else {
+          wBox.textContent = "No custom first-message intro set.";
+        }
+
         const sitBox = document.getElementById("activeSituationBox");
         if (data.current_situation) {
           sitBox.textContent = "Active: " + data.current_situation.content.replace(/^CURRENT_SITUATION:\s*/, "");
@@ -212,6 +238,46 @@
 
     async function togglePause() {
       await fetch(`/api/v1/agent/pause?paused=${!isPaused}`, { method: "POST", headers: headers() });
+      await loadOverview();
+    }
+
+    async function resetSessions() {
+      const res = await fetch("/api/v1/admin/sessions/reset", { method: "POST", headers: headers() });
+      const data = await res.json();
+      setMsg("statusMsg", `Reset ${data.deleted_sessions} WhatsApp session(s). Next message will receive the Welcome Intro!`);
+    }
+
+    async function saveWelcomeText() {
+      const intro_text = document.getElementById("welcomeInput").value.trim();
+      if (!intro_text) return setMsg("welcomeMsg", "Enter welcome intro text first.", true);
+      const res = await fetch("/api/v1/admin/welcome-intro", {
+        method: "POST", headers: headers({ "Content-Type": "application/json" }), body: JSON.stringify({ intro_text })
+      });
+      const data = await res.json();
+      if (!res.ok) return setMsg("welcomeMsg", data.detail || "Failed", true);
+      document.getElementById("welcomeInput").value = "";
+      setMsg("welcomeMsg", "First-message welcome intro saved!");
+      await loadOverview();
+    }
+
+    async function uploadWelcomePdf() {
+      const fileInput = document.getElementById("welcomePdfFile");
+      if (!fileInput.files.length) return setMsg("welcomeMsg", "Select a PDF file first.", true);
+      const form = new FormData();
+      form.append("file", fileInput.files[0]);
+      const res = await fetch("/api/v1/admin/welcome-intro/pdf", {
+        method: "POST", headers: headers(), body: form
+      });
+      const data = await res.json();
+      if (!res.ok) return setMsg("welcomeMsg", data.detail || "PDF upload failed", true);
+      fileInput.value = "";
+      setMsg("welcomeMsg", "PDF set as First-Message Welcome Intro!");
+      await loadOverview();
+    }
+
+    async function clearWelcome() {
+      await fetch("/api/v1/admin/welcome-intro", { method: "DELETE", headers: headers() });
+      setMsg("welcomeMsg", "Custom welcome intro cleared.");
       await loadOverview();
     }
 

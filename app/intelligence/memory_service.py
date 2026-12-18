@@ -102,6 +102,8 @@ class MemoryService:
         query_tokens = self._tokenize(query)
         scored: list[tuple[float, MemoryModel]] = []
         for mem in valid:
+            if mem.content.startswith("FIRST_MESSAGE_INTRO:"):
+                continue
             score = self._score_memory(mem, query_tokens, contact_id)
             if score > 0.0:
                 scored.append((score, mem))

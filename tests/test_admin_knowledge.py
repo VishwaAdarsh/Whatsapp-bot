@@ -55,6 +55,7 @@ def test_admin_console_auth_situation_text_and_pdf_retrieval(tmp_path: Path) -> 
     stub = RecordingStubLLMProvider(
         [
             LLMResult(content="Hey I'm Garvit, Simran's personal assistant. Simran is in college until 4 PM."),
+            LLMResult(content="Here is your AI notes help!"),
         ]
     )
     app.dependency_overrides[get_llm_provider] = lambda: stub
@@ -149,3 +150,48 @@ def test_admin_console_auth_situation_text_and_pdf_retrieval(tmp_path: Path) -> 
         assert clr.status_code == 200
         ov2 = tc.get("/api/v1/admin/overview", headers=headers).json()
         assert ov2["current_situation"] is None
+
+        # 9. Upload PDF Welcome Intro -> Turn 1 of any new chat sends exact PDF intro, Turn 2 continues via LLM
+        intro_pdf = _make_sample_pdf_bytes("Hey there! I am Kaju, Simran personal assistant.")
+        w_resp = tc.post(
+            "/api/v1/admin/welcome-intro/pdf",
+            headers=headers,
+            files={"file": ("kaju_intro.pdf", intro_pdf, "application/pdf")},
+        )
+        assert w_resp.status_code == 200
+
+        # New contact Turn 1 -> deterministic welcome intro (does NOT consume stub LLM)
+        t1 = tc.post(
+            "/api/v1/agent/turn",
+            headers=headers,
+            json={
+                "channel": "whatsapp_android",
+                "external_user_id": "NewStudent",
+                "message": "Hii",
+                "metadata": {"event_type": "notification_posted"},
+            },
+        )
+        assert t1.status_code == 200
+        assert "Hey there! I am Kaju, Simran personal assistant." in t1.json()["reply"]
+        sid = t1.json()["session_id"]
+
+        # Turn 2 in same session -> continues conversation with LLM (now stub.recorded_messages[1])
+        t2 = tc.post(
+            "/api/v1/agent/turn",
+            headers=headers,
+            json={
+                "session_id": sid,
+                "channel": "whatsapp_android",
+                "external_user_id": "NewStudent",
+                "message": "Artificial Intelligence notes please",
+                "metadata": {"event_type": "notification_posted"},
+            },
+        )
+        assert t2.status_code == 200
+        assert t2.json()["reply"] == "Here is your AI notes help!"
+        assert "SUBSEQUENT MESSAGE RULE" in stub.recorded_messages[1][0].content
+
+        # Reset sessions -> removes whatsapp_android sessions cleanly
+        rst = tc.post("/api/v1/admin/sessions/reset", headers=headers)
+        assert rst.status_code == 200
+        assert rst.json()["deleted_sessions"] >= 2

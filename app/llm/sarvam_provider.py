@@ -46,9 +46,12 @@ class SarvamAIProvider(LLMProvider):
         kwargs: dict[str, Any] = {
             "model": self.model_name,
             "messages": api_messages,
+            "max_tokens": 4096,
         }
         if json_mode and not tools:
             kwargs["response_format"] = {"type": "json_object"}
+        else:
+            kwargs["reasoning_effort"] = "low"
         if tools:
             kwargs["tools"] = [self._to_api_tool(t) for t in tools]
             kwargs["tool_choice"] = "auto"

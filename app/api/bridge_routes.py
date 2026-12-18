@@ -319,7 +319,7 @@ def ingest_bridge_event(
                     device_id=device.id,
                     session_id=agent_resp.session_id,
                     conversation_identifier=conv_id,
-                    reply_text=agent_resp.reply[:1000],
+                    reply_text=agent_resp.reply[:2000],
                     status="pending",
                 )
                 db.add(reply_row)
