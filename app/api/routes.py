@@ -113,6 +113,25 @@ def get_system_diagnostics(
         )
         worker_alive = (datetime.now(timezone.utc) - hb_utc) <= timedelta(seconds=180)
     pending_count = BridgeRepository(db).count_pending_replies()
+
+    def _to_utc(dt: datetime) -> datetime:
+        return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+
+    def _event_entry(e: ProcessedEventModel) -> dict[str, object]:
+        lag_seconds: float | None = None
+        if e.event_timestamp_utc is not None and e.created_at is not None:
+            lag_seconds = round(max(0.0, (_to_utc(e.created_at) - _to_utc(e.event_timestamp_utc)).total_seconds()), 2)
+        return {
+            "trace_id": e.trace_id,
+            "status": e.status,
+            "stage": e.processing_stage,
+            "decision_status": e.decision_status,
+            "reason_code": e.decision_reason_code,
+            "event_timestamp_utc": e.event_timestamp_utc.isoformat() if e.event_timestamp_utc else None,
+            "created_at": e.created_at.isoformat() if e.created_at else None,
+            "delivery_lag_seconds": lag_seconds,
+        }
+
     return {
         "database_connected": db_ok,
         "enable_bridge_auto_reply": settings.enable_bridge_auto_reply,
@@ -122,17 +141,7 @@ def get_system_diagnostics(
         "worker_status": "running" if worker_alive else "not_detected_or_stale",
         "last_worker_heartbeat_utc": last_hb.created_at.isoformat() if last_hb and last_hb.created_at else None,
         "pending_replies_count": pending_count,
-        "recent_event_decisions": [
-            {
-                "trace_id": e.trace_id,
-                "status": e.status,
-                "stage": e.processing_stage,
-                "decision_status": e.decision_status,
-                "reason_code": e.decision_reason_code,
-                "created_at": e.created_at.isoformat() if e.created_at else None,
-            }
-            for e in recent_events
-        ],
+        "recent_event_decisions": [_event_entry(e) for e in recent_events],
         "metrics": metrics.snapshot(pending_replies_count=pending_count),
     }
 

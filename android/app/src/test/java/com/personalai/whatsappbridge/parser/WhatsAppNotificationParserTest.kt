@@ -193,6 +193,12 @@ class WhatsAppNotificationParserTest {
     fun `ignores whatsapp system status alerts and emoji reactions`() {
         for (txt in listOf(
             "Checking for new messages",
+            "Calling…",
+            "Calling...",
+            "Ringing…",
+            "Ringing...",
+            "WhatsApp voice call",
+            "WhatsApp video call",
             "Ongoing voice call",
             "Missed voice call",
             "This message was deleted",
@@ -213,5 +219,39 @@ class WhatsAppNotificationParserTest {
             )
             assertNull("Expected null for '$txt'", WhatsAppNotificationParser.parseSnapshot(snap, "dev-1"))
         }
+    }
+
+    @Test
+    fun `ignores whatsapp ui progress titles and ongoing notifications`() {
+        val deletingChat = RawNotificationSnapshot(
+            packageName = "com.whatsapp",
+            notificationKey = "0|com.whatsapp|del",
+            postTimeMs = 1700000000000L,
+            isGroupSummary = false,
+            title = "Deleting selected chat…",
+            text = "1 chat",
+            conversationTitle = "Deleting selected chat…",
+            isGroupConversation = false,
+            latestSenderName = null,
+            latestMessageText = "1 chat",
+            replyActions = emptyList()
+        )
+        assertNull(WhatsAppNotificationParser.parseSnapshot(deletingChat, "dev-1"))
+
+        val ongoing = RawNotificationSnapshot(
+            packageName = "com.whatsapp",
+            notificationKey = "0|com.whatsapp|prog",
+            postTimeMs = 1700000000000L,
+            isGroupSummary = false,
+            title = "Backup",
+            text = "Uploading media",
+            conversationTitle = null,
+            isGroupConversation = false,
+            latestSenderName = null,
+            latestMessageText = "Uploading media",
+            replyActions = emptyList(),
+            isOngoingProgress = true
+        )
+        assertNull(WhatsAppNotificationParser.parseSnapshot(ongoing, "dev-1"))
     }
 }

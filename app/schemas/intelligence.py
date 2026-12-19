@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 
 
 class IntentCategory(str, Enum):
+    GREETING = "GREETING"
     GENERAL_QUESTION = "GENERAL_QUESTION"
     INFORMATION_REQUEST = "INFORMATION_REQUEST"
     STATEMENT = "STATEMENT"

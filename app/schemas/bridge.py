@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 class ReplyReasonCode(str, Enum):
     """Standardized, machine-readable reason codes for every bridge reply decision."""
 
+    EVENT_RECEIVED = "EVENT_RECEIVED"
     AUTO_REPLY_DISABLED = "AUTO_REPLY_DISABLED"
     AGENT_PAUSED = "AGENT_PAUSED"
     MISSING_CONVERSATION_ID = "MISSING_CONVERSATION_ID"
@@ -31,6 +32,8 @@ class ReplyReasonCode(str, Enum):
     REPLY_QUEUED = "REPLY_QUEUED"
     REPLY_DISPATCHED = "REPLY_DISPATCHED"
     REPLY_EXECUTION_FAILED = "REPLY_EXECUTION_FAILED"
+    REMOTE_INPUT_EXPIRED = "REMOTE_INPUT_EXPIRED"
+    RETRY_SCHEDULED = "RETRY_SCHEDULED"
     NON_TEXT_EVENT = "NON_TEXT_EVENT"
 
 
@@ -49,15 +52,21 @@ class BridgeEventStage(str, Enum):
     VALIDATED = "VALIDATED"
     DEDUPLICATED = "DEDUPLICATED"
     CONVERSATION_RESOLVED = "CONVERSATION_RESOLVED"
+    CLASSIFIED = "CLASSIFIED"
     AI_PROCESSING = "AI_PROCESSING"
     REPLY_POLICY_CHECK = "REPLY_POLICY_CHECK"
+    PROCESSED = "PROCESSED"
     SKIPPED = "SKIPPED"
     REPLY_PERSISTED = "REPLY_PERSISTED"
     REPLY_AVAILABLE = "REPLY_AVAILABLE"
+    REPLY_QUEUED = "REPLY_QUEUED"
     ANDROID_DISPATCH_ATTEMPTED = "ANDROID_DISPATCH_ATTEMPTED"
+    RETRY_PENDING = "RETRY_PENDING"
     RETRYABLE_FAILURE = "RETRYABLE_FAILURE"
+    FAILED = "FAILED"
     PERMANENT_FAILURE = "PERMANENT_FAILURE"
     DISPATCHED = "DISPATCHED"
+    REPLY_DISPATCHED = "REPLY_DISPATCHED"
 
 
 class ReplyInstructionLifecycle(str, Enum):
@@ -164,6 +173,7 @@ class PendingReplyInstructionOut(BaseModel):
     reply_text: str
     created_at: datetime
     trace_id: str | None = None
+    event_id: str | None = None
     lifecycle_state: str = ReplyInstructionLifecycle.AVAILABLE.value
 
 

@@ -93,6 +93,29 @@ object EventDeliveryEvaluator {
             DeliveryOutcome.FAILED -> DeliveryOutcome.FAILED to "FAILED_PERMANENT"
         }
     }
+
+    fun parseIsoTimestampMs(isoText: String?): Long? {
+        val raw = isoText?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        return try {
+            java.time.OffsetDateTime.parse(raw).toInstant().toEpochMilli()
+        } catch (_: Throwable) {
+            try {
+                java.time.LocalDateTime.parse(raw).toInstant(java.time.ZoneOffset.UTC).toEpochMilli()
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    fun isPendingReplyStale(
+        createdAtIso: String?,
+        nowMs: Long = System.currentTimeMillis(),
+        ttlMs: Long = BridgeConfig.REPLY_CACHE_TTL_MS
+    ): Boolean {
+        val createdMs = parseIsoTimestampMs(createdAtIso) ?: return false
+        return (nowMs - createdMs) > ttlMs
+    }
 }
 
 /**
@@ -140,17 +163,26 @@ class EventDeliveryWorker(
             eventJson: String,
             fromWorker: Boolean = false
         ): DeliveryOutcome {
+            val parsedPayload = try {
+                JSONObject(eventJson)
+            } catch (_: Exception) {
+                null
+            }
+            val payloadEventId = parsedPayload?.optString("event_id").orEmpty()
+            val payloadTraceId = parsedPayload?.optString("trace_id").orEmpty()
             val diag = BridgeDiagnosticsStore(context)
             val client = BridgeApiClient()
             val response = client.sendEvent(creds, eventJson)
             val ack = EventDeliveryEvaluator.evaluateResponse(response)
+            val effectiveTraceId = ack.traceId.ifEmpty { payloadTraceId }
+            val effectiveEventId = payloadEventId
 
             diag.recordEventDelivery(
                 httpCode = ack.httpCode,
                 backendReachable = ack.backendReachable,
-                traceId = ack.traceId,
+                traceId = effectiveTraceId,
                 decision = ack.decisionStatus,
-                reasonCode = ack.reasonCode
+                reasonCode = if (ack.outcome == DeliveryOutcome.RETRY) "RETRY_SCHEDULED (${ack.reasonCode})" else ack.reasonCode
             )
             if (response.ok) {
                 diag.updateBackendHealth(reachable = true, databaseConnected = true)
@@ -159,6 +191,9 @@ class EventDeliveryWorker(
             }
 
             if (response.ok) {
+                if (effectiveEventId.isNotEmpty()) {
+                    diag.markEventSubmitted(effectiveEventId)
+                }
                 if (ack.replyId.isNotEmpty() && ack.replyText.isNotEmpty() && ack.conversationId.isNotEmpty()) {
                     val dispatchStatus = executeAndReport(
                         context = context,
@@ -168,7 +203,8 @@ class EventDeliveryWorker(
                         replyId = ack.replyId,
                         convId = ack.conversationId,
                         replyText = ack.replyText,
-                        traceId = ack.traceId
+                        traceId = effectiveTraceId,
+                        eventId = effectiveEventId.ifEmpty { null }
                     )
                     lastActivitySummary = "Event: ${ack.eventStatus} | Decision: ${ack.reasonCode} | Reply: $dispatchStatus"
                 } else {
@@ -193,7 +229,8 @@ class EventDeliveryWorker(
             replyId: String,
             convId: String,
             replyText: String,
-            traceId: String
+            traceId: String,
+            eventId: String? = null
         ): String {
             val persistedHandled = diag.getHandledReplyStatus(replyId)
             if (persistedHandled != null || RemoteInputReplyExecutor.wasReplyAlreadyAttempted(replyId)) {
@@ -204,11 +241,13 @@ class EventDeliveryWorker(
                 context = context,
                 conversationIdentifier = convId,
                 replyText = replyText,
-                replyId = replyId
+                replyId = replyId,
+                eventId = eventId
             )
             diag.markReplyIdHandled(replyId, dispatch.status)
             val reason = when (dispatch.status) {
                 "accepted" -> "REPLY_DISPATCHED"
+                "expired" -> "REMOTE_INPUT_EXPIRED"
                 else -> "REPLY_EXECUTION_FAILED"
             }
             diag.recordReplyDispatch(
@@ -226,6 +265,19 @@ class EventDeliveryWorker(
             return dispatch.status
         }
 
+        fun drainPendingIfPaired(context: Context) {
+            val store = DeviceCredentialStore(context)
+            if (store.isPaused()) return
+            val creds = store.loadCredentials() ?: return
+            val diag = BridgeDiagnosticsStore(context)
+            val client = BridgeApiClient()
+            try {
+                drainPendingReplies(context, client, creds, diag, excludeReplyId = "")
+            } catch (_: Throwable) {
+                // Opportunistic background drain; transient failures retry on next poll or event.
+            }
+        }
+
         private fun drainPendingReplies(
             context: Context,
             client: BridgeApiClient,
@@ -241,9 +293,20 @@ class EventDeliveryWorker(
                 val conv = item.optString("conversation_identifier").orEmpty()
                 val text = item.optString("reply_text").orEmpty()
                 val tr = item.optString("trace_id").orEmpty()
+                val evtId = item.optString("event_id").orEmpty().ifEmpty { null }
+                val createdAt = item.optString("created_at").orEmpty()
                 if (rid.isEmpty() || rid == excludeReplyId || conv.isEmpty() || text.isEmpty()) continue
-                if (RemoteInputReplyExecutor.hasActiveReplyTarget(conv)) {
-                    executeAndReport(context, client, creds, diag, rid, conv, text, tr)
+                if (RemoteInputReplyExecutor.hasActiveReplyTarget(conv, eventId = evtId)) {
+                    executeAndReport(context, client, creds, diag, rid, conv, text, tr, eventId = evtId)
+                } else if (EventDeliveryEvaluator.isPendingReplyStale(createdAt)) {
+                    diag.markReplyIdHandled(rid, "expired")
+                    client.reportReplyOutcome(
+                        creds = creds,
+                        replyId = rid,
+                        status = "expired",
+                        failureReason = "REMOTE_INPUT_EXPIRED_STALE",
+                        traceId = tr.ifEmpty { null }
+                    )
                 }
             }
         }

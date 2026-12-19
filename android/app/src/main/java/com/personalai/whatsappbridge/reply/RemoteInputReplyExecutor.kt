@@ -9,13 +9,19 @@ import android.service.notification.StatusBarNotification
 import com.personalai.whatsappbridge.config.BridgeConfig
 import java.util.concurrent.ConcurrentHashMap
 
-data class CachedReplyTarget(
+data class CachedTargetEntry<T>(
+    val eventId: String?,
     val notificationKey: String,
     val conversationIdentifier: String,
-    val actionIntent: PendingIntent,
-    val remoteInputs: Array<RemoteInput>,
+    val payload: T,
+    val remoteInputResultKeys: List<String>,
     val cachedAtMs: Long,
     val postTimeMs: Long = cachedAtMs
+)
+
+data class PendingIntentTarget(
+    val actionIntent: PendingIntent,
+    val remoteInputs: Array<RemoteInput>
 )
 
 data class ReplyDispatchResult(
@@ -30,7 +36,7 @@ data class LastSentReply(
 )
 
 /**
- * Pure JVM-testable cache state helpers (expiry, replacement, duplicate dispatch guards).
+ * Pure JVM-testable cache state helpers (expiry, replacement, echo suppression without dropping valid fast follow-ups).
  */
 object ReplyCacheLogic {
     fun isExpired(cachedAtMs: Long, nowMs: Long, ttlMs: Long = BridgeConfig.REPLY_CACHE_TTL_MS): Boolean {
@@ -56,20 +62,156 @@ object ReplyCacheLogic {
         if (lastSent == null) return false
         val elapsed = nowMs - lastSent.sentAtMs
         if (elapsed < 0L) return false
-        if (elapsed < burstWindowMs) return true
         val incoming = messageText?.trim().orEmpty()
+        // Suppress blank transient updates during immediate burst OR exact self-echo within 60s.
+        // Never suppress distinct non-empty incoming user messages solely by time window.
+        if (elapsed < burstWindowMs && incoming.isEmpty()) return true
         return elapsed < echoWindowMs && incoming.isNotEmpty() && incoming == lastSent.replyText.trim()
     }
 }
 
 /**
- * Caches active WhatsApp RemoteInput reply actions and executes them safely.
- * Never claims recipient delivery without dispatch evidence and prevents duplicate execution per replyId.
+ * Thread-safe event-correlated registry keeping exact event targets isolated from newer conversation
+ * notifications while offering newest-first valid fallback targets if an earlier PendingIntent expires.
+ */
+class ReplyActionTargetRegistry<T>(
+    private val ttlMs: Long = BridgeConfig.REPLY_CACHE_TTL_MS,
+    private val maxPerConversation: Int = 8
+) {
+    private val eventTargets = ConcurrentHashMap<String, CachedTargetEntry<T>>()
+    private val conversationTargets = ConcurrentHashMap<String, MutableList<CachedTargetEntry<T>>>()
+
+    @Synchronized
+    fun cacheTarget(
+        eventId: String?,
+        conversationIdentifier: String,
+        notificationKey: String,
+        postTimeMs: Long,
+        payload: T,
+        remoteInputResultKeys: List<String> = emptyList(),
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (conversationIdentifier.isBlank()) return
+        val entry = CachedTargetEntry(
+            eventId = eventId?.takeIf { it.isNotBlank() },
+            notificationKey = notificationKey,
+            conversationIdentifier = conversationIdentifier,
+            payload = payload,
+            remoteInputResultKeys = remoteInputResultKeys,
+            cachedAtMs = nowMs,
+            postTimeMs = postTimeMs
+        )
+        if (entry.eventId != null) {
+            eventTargets[entry.eventId] = entry
+        }
+        val list = conversationTargets.getOrPut(conversationIdentifier) { mutableListOf() }
+        list.removeAll { it.notificationKey == notificationKey && it.postTimeMs == postTimeMs }
+        list.add(0, entry)
+        list.sortByDescending { it.postTimeMs }
+        while (list.size > maxPerConversation) {
+            list.removeAt(list.size - 1)
+        }
+    }
+
+    @Synchronized
+    fun selectCandidates(
+        conversationIdentifier: String?,
+        eventId: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Pair<List<CachedTargetEntry<T>>, String> {
+        if (conversationIdentifier.isNullOrBlank()) return emptyList<CachedTargetEntry<T>>() to "UNAVAILABLE"
+
+        var sawExpired = false
+        val ordered = mutableListOf<CachedTargetEntry<T>>()
+
+        if (!eventId.isNullOrBlank()) {
+            val specific = eventTargets[eventId]
+            if (specific != null) {
+                if (ReplyCacheLogic.isExpired(specific.cachedAtMs, nowMs, ttlMs)) {
+                    eventTargets.remove(eventId)
+                    sawExpired = true
+                } else {
+                    ordered.add(specific)
+                }
+            }
+        }
+
+        val convList = conversationTargets[conversationIdentifier]
+        if (convList != null) {
+            val iter = convList.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (ReplyCacheLogic.isExpired(entry.cachedAtMs, nowMs, ttlMs)) {
+                    iter.remove()
+                    if (entry.eventId != null) {
+                        eventTargets.remove(entry.eventId)
+                    }
+                    sawExpired = true
+                } else if (ordered.none {
+                        it.notificationKey == entry.notificationKey && it.postTimeMs == entry.postTimeMs
+                    }
+                ) {
+                    ordered.add(entry)
+                }
+            }
+        }
+
+        return when {
+            ordered.isNotEmpty() -> ordered to "AVAILABLE"
+            sawExpired -> emptyList<CachedTargetEntry<T>>() to "EXPIRED"
+            else -> emptyList<CachedTargetEntry<T>>() to "UNAVAILABLE"
+        }
+    }
+
+    @Synchronized
+    fun evictEntry(entry: CachedTargetEntry<T>) {
+        if (entry.eventId != null) {
+            eventTargets.remove(entry.eventId)
+        }
+        conversationTargets[entry.conversationIdentifier]?.removeIf {
+            it.notificationKey == entry.notificationKey && it.postTimeMs == entry.postTimeMs
+        }
+    }
+
+    @Synchronized
+    fun removeByNotificationKey(notificationKey: String, postTimeMs: Long = Long.MAX_VALUE) {
+        eventTargets.entries.removeIf {
+            ReplyCacheLogic.shouldEvictOnRemoval(
+                cachedNotificationKey = it.value.notificationKey,
+                cachedPostTimeMs = it.value.postTimeMs,
+                removedNotificationKey = notificationKey,
+                removedPostTimeMs = postTimeMs
+            )
+        }
+        conversationTargets.values.forEach { list ->
+            list.removeIf {
+                ReplyCacheLogic.shouldEvictOnRemoval(
+                    cachedNotificationKey = it.notificationKey,
+                    cachedPostTimeMs = it.postTimeMs,
+                    removedNotificationKey = notificationKey,
+                    removedPostTimeMs = postTimeMs
+                )
+            }
+        }
+    }
+
+    @Synchronized
+    fun clear() {
+        eventTargets.clear()
+        conversationTargets.clear()
+    }
+}
+
+/**
+ * Caches active WhatsApp RemoteInput reply actions correlated by eventId and conversation,
+ * validates PendingIntent + free-form RemoteInput usability, prevents concurrent double dispatch,
+ * and falls back to the freshest valid conversation action if an event-specific PendingIntent expired.
  */
 object RemoteInputReplyExecutor {
-    private val cache = ConcurrentHashMap<String, CachedReplyTarget>()
+    private val registry = ReplyActionTargetRegistry<PendingIntentTarget>()
     private val recentReplies = ConcurrentHashMap<String, LastSentReply>()
     private val handledReplyOutcomes = ConcurrentHashMap<String, String>()
+    private val conversationLocks = ConcurrentHashMap<String, Any>()
 
     fun shouldSuppressEcho(
         conversationIdentifier: String?,
@@ -88,7 +230,11 @@ object RemoteInputReplyExecutor {
         )
     }
 
-    fun cacheFromNotification(sbn: StatusBarNotification, conversationIdentifier: String?): String {
+    fun cacheFromNotification(
+        sbn: StatusBarNotification,
+        conversationIdentifier: String?,
+        eventId: String? = null
+    ): String {
         if (conversationIdentifier.isNullOrBlank()) return "UNAVAILABLE"
         val actions = sbn.notification.actions ?: return "UNAVAILABLE"
         val replyAction = actions.firstOrNull { action ->
@@ -98,41 +244,35 @@ object RemoteInputReplyExecutor {
 
         val remoteInputs = replyAction.remoteInputs ?: return "UNAVAILABLE"
         val pendingIntent = replyAction.actionIntent ?: return "UNAVAILABLE"
+        val resultKeys = remoteInputs.filter { it.allowFreeFormInput }.mapNotNull { it.resultKey }
 
-        cache[conversationIdentifier] = CachedReplyTarget(
-            notificationKey = sbn.key,
+        registry.cacheTarget(
+            eventId = eventId,
             conversationIdentifier = conversationIdentifier,
-            actionIntent = pendingIntent,
-            remoteInputs = remoteInputs,
-            cachedAtMs = System.currentTimeMillis(),
-            postTimeMs = sbn.postTime
+            notificationKey = sbn.key,
+            postTimeMs = sbn.postTime,
+            payload = PendingIntentTarget(actionIntent = pendingIntent, remoteInputs = remoteInputs),
+            remoteInputResultKeys = resultKeys,
+            nowMs = System.currentTimeMillis()
         )
         return "AVAILABLE"
     }
 
     fun removeByNotificationKey(notificationKey: String, postTimeMs: Long = Long.MAX_VALUE) {
-        cache.entries.removeIf {
-            ReplyCacheLogic.shouldEvictOnRemoval(
-                cachedNotificationKey = it.value.notificationKey,
-                cachedPostTimeMs = it.value.postTimeMs,
-                removedNotificationKey = notificationKey,
-                removedPostTimeMs = postTimeMs
-            )
-        }
+        registry.removeByNotificationKey(notificationKey, postTimeMs)
     }
 
-    fun getReplyActionState(conversationIdentifier: String?, nowMs: Long = System.currentTimeMillis()): String {
-        if (conversationIdentifier.isNullOrBlank()) return "UNAVAILABLE"
-        val target = cache[conversationIdentifier] ?: return "UNAVAILABLE"
-        if (ReplyCacheLogic.isExpired(target.cachedAtMs, nowMs)) {
-            cache.remove(conversationIdentifier)
-            return "EXPIRED"
-        }
-        return "AVAILABLE"
+    fun getReplyActionState(
+        conversationIdentifier: String?,
+        nowMs: Long = System.currentTimeMillis(),
+        eventId: String? = null
+    ): String {
+        val (_, state) = registry.selectCandidates(conversationIdentifier, eventId, nowMs)
+        return state
     }
 
-    fun hasActiveReplyTarget(conversationIdentifier: String): Boolean {
-        return getReplyActionState(conversationIdentifier) == "AVAILABLE"
+    fun hasActiveReplyTarget(conversationIdentifier: String, eventId: String? = null): Boolean {
+        return getReplyActionState(conversationIdentifier, eventId = eventId) == "AVAILABLE"
     }
 
     fun wasReplyAlreadyAttempted(replyId: String): Boolean = handledReplyOutcomes.containsKey(replyId)
@@ -141,55 +281,86 @@ object RemoteInputReplyExecutor {
         context: Context,
         conversationIdentifier: String,
         replyText: String,
-        replyId: String? = null
+        replyId: String? = null,
+        eventId: String? = null
     ): ReplyDispatchResult {
-        if (!replyId.isNullOrBlank() && handledReplyOutcomes.containsKey(replyId)) {
-            val prev = handledReplyOutcomes[replyId] ?: "failed"
-            return ReplyDispatchResult(
-                status = prev,
-                failureReason = "Skipped duplicate local dispatch for replyId.",
-                actionState = getReplyActionState(conversationIdentifier)
-            )
+        if (!replyId.isNullOrBlank()) {
+            val prev = handledReplyOutcomes.putIfAbsent(replyId, "dispatching")
+            if (prev != null) {
+                return ReplyDispatchResult(
+                    status = if (prev == "dispatching") "accepted" else prev,
+                    failureReason = "Skipped duplicate concurrent/local dispatch for replyId.",
+                    actionState = getReplyActionState(conversationIdentifier, eventId = eventId)
+                )
+            }
         }
 
-        val target = cache[conversationIdentifier]
-            ?: return ReplyDispatchResult("expired", "No active reply notification cached.", "UNAVAILABLE")
-
-        if (ReplyCacheLogic.isExpired(target.cachedAtMs, System.currentTimeMillis())) {
-            cache.remove(conversationIdentifier)
-            return ReplyDispatchResult("expired", "Cached reply action exceeded TTL.", "EXPIRED")
-        }
-
-        val primaryInput = target.remoteInputs.firstOrNull { it.allowFreeFormInput }
-            ?: return ReplyDispatchResult("failed", "No free-form RemoteInput available.", "UNAVAILABLE")
-
-        val fillInIntent = Intent()
-        val resultsBundle = Bundle().apply {
-            putCharSequence(primaryInput.resultKey, replyText)
-        }
-        RemoteInput.addResultsToIntent(target.remoteInputs, fillInIntent, resultsBundle)
-
-        return try {
-            if (!replyId.isNullOrBlank()) {
-                handledReplyOutcomes[replyId] = "failed"
+        val lock = conversationLocks.computeIfAbsent(conversationIdentifier) { Any() }
+        synchronized(lock) {
+            val (candidates, state) = registry.selectCandidates(conversationIdentifier, eventId)
+            if (candidates.isEmpty()) {
+                if (!replyId.isNullOrBlank()) {
+                    handledReplyOutcomes[replyId] = "expired"
+                }
+                return ReplyDispatchResult(
+                    status = "expired",
+                    failureReason = if (state == "EXPIRED") {
+                        "Cached reply action exceeded TTL."
+                    } else {
+                        "No active reply notification cached."
+                    },
+                    actionState = state
+                )
             }
-            target.actionIntent.send(context, 0, fillInIntent)
-            if (!replyId.isNullOrBlank()) {
-                handledReplyOutcomes[replyId] = "accepted"
+
+            var lastFailure: ReplyDispatchResult? = null
+            for (target in candidates) {
+                val primaryInput = target.payload.remoteInputs.firstOrNull { it.allowFreeFormInput }
+                if (primaryInput == null) {
+                    lastFailure = ReplyDispatchResult("failed", "No free-form RemoteInput available.", "UNAVAILABLE")
+                    continue
+                }
+
+                val fillInIntent = Intent()
+                val resultsBundle = Bundle().apply {
+                    putCharSequence(primaryInput.resultKey, replyText)
+                }
+                RemoteInput.addResultsToIntent(target.payload.remoteInputs, fillInIntent, resultsBundle)
+
+                try {
+                    target.payload.actionIntent.send(context, 0, fillInIntent)
+                    if (!replyId.isNullOrBlank()) {
+                        handledReplyOutcomes[replyId] = "accepted"
+                    }
+                    recentReplies[conversationIdentifier] = LastSentReply(
+                        replyText = replyText,
+                        sentAtMs = System.currentTimeMillis()
+                    )
+                    return ReplyDispatchResult("accepted", null, "AVAILABLE")
+                } catch (_: PendingIntent.CanceledException) {
+                    registry.evictEntry(target)
+                    lastFailure = ReplyDispatchResult(
+                        status = "expired",
+                        failureReason = "WhatsApp reply PendingIntent was canceled or expired.",
+                        actionState = "EXPIRED"
+                    )
+                } catch (exc: Exception) {
+                    if (!replyId.isNullOrBlank()) {
+                        handledReplyOutcomes[replyId] = "failed"
+                    }
+                    return ReplyDispatchResult(
+                        status = "failed",
+                        failureReason = "Reply dispatch error: ${exc.javaClass.simpleName}",
+                        actionState = "UNAVAILABLE"
+                    )
+                }
             }
-            recentReplies[conversationIdentifier] = LastSentReply(
-                replyText = replyText,
-                sentAtMs = System.currentTimeMillis()
-            )
-            ReplyDispatchResult("accepted", null, "AVAILABLE")
-        } catch (_: PendingIntent.CanceledException) {
-            cache.remove(conversationIdentifier)
+
+            val finalRes = lastFailure ?: ReplyDispatchResult("expired", "No usable reply target available.", "EXPIRED")
             if (!replyId.isNullOrBlank()) {
-                handledReplyOutcomes[replyId] = "expired"
+                handledReplyOutcomes[replyId] = finalRes.status
             }
-            ReplyDispatchResult("expired", "WhatsApp reply PendingIntent was canceled or expired.", "EXPIRED")
-        } catch (exc: Exception) {
-            ReplyDispatchResult("failed", "Reply dispatch error: ${exc.javaClass.simpleName}", "UNAVAILABLE")
+            return finalRes
         }
     }
 }

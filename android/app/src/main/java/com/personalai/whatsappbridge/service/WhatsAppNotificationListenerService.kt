@@ -8,6 +8,7 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.personalai.whatsappbridge.config.BridgeConfig
 import com.personalai.whatsappbridge.diagnostics.BridgeDiagnosticsStore
+import com.personalai.whatsappbridge.model.DeviceCredentials
 import com.personalai.whatsappbridge.parser.WhatsAppNotificationParser
 import com.personalai.whatsappbridge.reply.RemoteInputReplyExecutor
 import com.personalai.whatsappbridge.security.DeviceCredentialStore
@@ -30,6 +31,11 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
         BridgeDiagnosticsStore(applicationContext).updateListenerState(connected = true)
         Log.i(TAG, "NotificationListener connected")
         sendBroadcast(Intent(BridgeConfig.ACTION_LISTENER_STATE_CHANGED).setPackage(packageName))
+        val appCtx = applicationContext
+        deliveryExecutor.execute {
+            syncActiveNotifications(appCtx)
+            EventDeliveryWorker.drainPendingIfPaired(appCtx)
+        }
     }
 
     override fun onListenerDisconnected() {
@@ -66,8 +72,12 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
             return
         }
 
-        // Cache active RemoteInput target if available & record honest action state
-        val actionState = RemoteInputReplyExecutor.cacheFromNotification(sbn, event.conversationIdentifier)
+        // Cache active RemoteInput target correlated with both eventId and conversationIdentifier
+        val actionState = RemoteInputReplyExecutor.cacheFromNotification(
+            sbn = sbn,
+            conversationIdentifier = event.conversationIdentifier,
+            eventId = event.eventId
+        )
         BridgeDiagnosticsStore(applicationContext).recordNotificationSeen(actionState = actionState)
 
         // Do not forward redacted or empty notifications to the AI backend
@@ -79,22 +89,62 @@ class WhatsAppNotificationListenerService : NotificationListenerService() {
         val appCtx = applicationContext
         val payloadStr = event.toJson().toString()
         deliveryExecutor.execute {
-            try {
-                val outcome = EventDeliveryWorker.deliverNow(appCtx, creds, payloadStr)
-                if (outcome == com.personalai.whatsappbridge.worker.DeliveryOutcome.RETRY) {
-                    EventDeliveryWorker.enqueue(
-                        context = appCtx,
-                        eventId = event.eventId,
-                        eventJson = payloadStr
-                    )
-                }
-            } catch (_: Throwable) {
+            deliverEventPayloadOrEnqueue(appCtx, creds, event.eventId, payloadStr)
+        }
+    }
+
+    private fun syncActiveNotifications(appCtx: android.content.Context) {
+        val store = DeviceCredentialStore(appCtx)
+        if (store.isPaused()) return
+        val creds = store.loadCredentials() ?: return
+        val diag = BridgeDiagnosticsStore(appCtx)
+        val active = try {
+            activeNotifications
+        } catch (_: Throwable) {
+            null
+        } ?: return
+
+        for (sbn in active) {
+            if (sbn == null || !WhatsAppNotificationParser.isEligiblePackage(sbn.packageName)) continue
+            val snapshot = WhatsAppNotificationParser.extractSnapshot(sbn)
+            val event = WhatsAppNotificationParser.parseSnapshot(snapshot, creds.deviceId) ?: continue
+
+            RemoteInputReplyExecutor.cacheFromNotification(
+                sbn = sbn,
+                conversationIdentifier = event.conversationIdentifier,
+                eventId = event.eventId
+            )
+
+            if (event.isRedacted || event.messageText.isNullOrBlank()) continue
+            if (RemoteInputReplyExecutor.shouldSuppressEcho(event.conversationIdentifier, event.messageText)) continue
+            if (diag.wasEventSubmitted(event.eventId)) continue
+
+            val payloadStr = event.toJson().toString()
+            deliverEventPayloadOrEnqueue(appCtx, creds, event.eventId, payloadStr)
+        }
+    }
+
+    private fun deliverEventPayloadOrEnqueue(
+        appCtx: android.content.Context,
+        creds: DeviceCredentials,
+        eventId: String,
+        payloadStr: String
+    ) {
+        try {
+            val outcome = EventDeliveryWorker.deliverNow(appCtx, creds, payloadStr)
+            if (outcome == com.personalai.whatsappbridge.worker.DeliveryOutcome.RETRY) {
                 EventDeliveryWorker.enqueue(
                     context = appCtx,
-                    eventId = event.eventId,
+                    eventId = eventId,
                     eventJson = payloadStr
                 )
             }
+        } catch (_: Throwable) {
+            EventDeliveryWorker.enqueue(
+                context = appCtx,
+                eventId = eventId,
+                eventJson = payloadStr
+            )
         }
     }
 

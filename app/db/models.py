@@ -134,6 +134,7 @@ class ProcessedEventModel(Base):
     processing_stage: Mapped[str | None] = mapped_column(String(48), nullable=True)
     decision_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
     decision_reason_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    event_timestamp_utc: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=_utcnow)
     updated_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True, default=_utcnow, onupdate=_utcnow

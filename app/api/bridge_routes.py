@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from sqlalchemy import desc, select
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.agent.orchestrator import AgentOrchestrator
@@ -24,7 +26,13 @@ from app.api.deps import (
 )
 from app.config import Settings
 from app.db.bridge_repository import BridgeRepository, ReplyStateTransitionError
-from app.db.models import ContactModel, DeviceModel, ProductivityPreferenceModel, ReplyInstructionModel
+from app.db.models import (
+    ContactModel,
+    DeviceModel,
+    MessageModel,
+    ProductivityPreferenceModel,
+    ReplyInstructionModel,
+)
 from app.db.repository import SessionRepository
 from app.db.session import check_database_connection
 from app.intelligence.contact_resolver import ContactResolver
@@ -64,6 +72,14 @@ _IGNORED_SYSTEM_TEXTS = frozenset(
     {
         "checking for new messages",
         "checking for new calls",
+        "calling…",
+        "calling...",
+        "ringing…",
+        "ringing...",
+        "connecting…",
+        "connecting...",
+        "whatsapp voice call",
+        "whatsapp video call",
         "ongoing voice call",
         "ongoing video call",
         "incoming voice call",
@@ -95,6 +111,36 @@ class BridgeProcessingError(RuntimeError):
         self.reason_code = reason_code
         self.processing_stage = processing_stage
         self.detail = detail
+
+
+_EVENT_LOCKS_GUARD = threading.Lock()
+_EVENT_LOCKS: dict[str, tuple[threading.Lock, int]] = {}
+
+
+@contextmanager
+def _acquire_event_lock(idem_key: str) -> Iterator[None]:
+    """Serialize concurrent requests sharing the same device:event_id without blocking distinct events."""
+    with _EVENT_LOCKS_GUARD:
+        entry = _EVENT_LOCKS.get(idem_key)
+        if entry is None:
+            lock = threading.Lock()
+            _EVENT_LOCKS[idem_key] = (lock, 1)
+        else:
+            lock, waiters = entry
+            _EVENT_LOCKS[idem_key] = (lock, waiters + 1)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _EVENT_LOCKS_GUARD:
+            cur = _EVENT_LOCKS.get(idem_key)
+            if cur is not None:
+                lk, waiters = cur
+                if waiters <= 1:
+                    _EVENT_LOCKS.pop(idem_key, None)
+                else:
+                    _EVENT_LOCKS[idem_key] = (lk, waiters - 1)
 
 
 def _has_usable_reply_action(actions: list[Any]) -> bool:
@@ -185,24 +231,6 @@ def _evaluate_reply_policy(
         )
 
     now = datetime.now(timezone.utc)
-    recent_cutoff = now - timedelta(seconds=5)
-    recent_reply = db.scalars(
-        select(ReplyInstructionModel)
-        .where(
-            ReplyInstructionModel.device_id == device.id,
-            ReplyInstructionModel.conversation_identifier == conv_id,
-            ReplyInstructionModel.created_at >= recent_cutoff,
-        )
-        .order_by(desc(ReplyInstructionModel.created_at))
-        .limit(1)
-    ).first()
-    if recent_reply is not None:
-        return ReplyDecisionOut(
-            status=ReplyDecisionStatus.SKIPPED,
-            reason_code=ReplyReasonCode.RECENT_REPLY_DUPLICATE,
-            detail="Suppressed duplicate reply within 5-second burst window.",
-        )
-
     echo_cutoff = now - timedelta(seconds=60)
     last_reply = db.scalars(
         select(ReplyInstructionModel)
@@ -394,31 +422,13 @@ def ingest_bridge_event(
     bridge_repo = BridgeRepository(db)
     idem_key = f"{device.id}:{event.event_id}"
 
-    try:
-        existing = bridge_repo.get_processed_event(idem_key)
-    except SQLAlchemyError as exc:
-        db.rollback()
-        metrics.inc("database_operation_errors_total", operation="read")
-        metrics.inc("bridge_events_failed_total", reason_code=ReplyReasonCode.DATABASE_READ_FAILED.value)
-        logger.error(
-            "Database read failed checking bridge event idempotency",
-            extra={"extra_fields": {"trace_id": trace_id, "device_id": device.id[:8], "stage": BridgeEventStage.DEDUPLICATED.value}},
-        )
-        raise BridgeProcessingError(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            trace_id=trace_id,
-            reason_code=ReplyReasonCode.DATABASE_READ_FAILED,
-            processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
-            detail="Database read failed while checking event deduplication.",
-        ) from exc
-
-    if existing is not None:
-        effective_trace = existing.trace_id or trace_id
+    def _duplicate_ack_from_existing(existing_row) -> BridgeEventAck:
+        effective_trace = existing_row.trace_id or trace_id
         try:
             pending_row = bridge_repo.find_recoverable_reply_for_event(
                 device_id=device.id,
                 event_id=event.event_id,
-                session_id=existing.session_id,
+                session_id=existing_row.session_id,
             )
         except SQLAlchemyError as exc:
             db.rollback()
@@ -438,13 +448,13 @@ def ingest_bridge_event(
                 event_id=event.event_id,
                 status="duplicate",
                 trace_id=effective_trace,
-                processing_stage=BridgeEventStage.REPLY_AVAILABLE.value,
+                processing_stage=BridgeEventStage.REPLY_QUEUED.value,
                 reply_decision=ReplyDecisionOut(
                     status=ReplyDecisionStatus.QUEUED,
                     reason_code=ReplyReasonCode.EVENT_DUPLICATE,
                     detail="Duplicate event recovered unexecuted pending reply.",
                 ),
-                session_id=existing.session_id,
+                session_id=existing_row.session_id,
                 pending_reply_id=pending_row.id,
                 pending_reply_text=pending_row.reply_text,
                 conversation_identifier=pending_row.conversation_identifier,
@@ -453,14 +463,67 @@ def ingest_bridge_event(
             event_id=event.event_id,
             status="duplicate",
             trace_id=effective_trace,
-            processing_stage=existing.processing_stage or BridgeEventStage.DEDUPLICATED.value,
+            processing_stage=existing_row.processing_stage or BridgeEventStage.DEDUPLICATED.value,
             reply_decision=ReplyDecisionOut(
                 status=ReplyDecisionStatus.SKIPPED,
                 reason_code=ReplyReasonCode.EVENT_DUPLICATE,
-                detail=f"Event already processed (prior reason: {existing.decision_reason_code or existing.status}).",
+                detail=f"Event already processed (prior reason: {existing_row.decision_reason_code or existing_row.status}).",
             ),
-            session_id=existing.session_id,
+            session_id=existing_row.session_id,
         )
+
+    with _acquire_event_lock(idem_key):
+        return _ingest_bridge_event_locked(
+            event=event,
+            device=device,
+            db=db,
+            orchestrator=orchestrator,
+            settings=settings,
+            bridge_repo=bridge_repo,
+            idem_key=idem_key,
+            started_at=started_at,
+            trace_id=trace_id,
+            conv_id=conv_id,
+            conv_ref=conv_ref,
+            duplicate_builder=_duplicate_ack_from_existing,
+        )
+
+
+def _ingest_bridge_event_locked(
+    *,
+    event: NormalizedBridgeEvent,
+    device: DeviceModel,
+    db: Session,
+    orchestrator: AgentOrchestrator,
+    settings: Settings,
+    bridge_repo: BridgeRepository,
+    idem_key: str,
+    started_at: float,
+    trace_id: str,
+    conv_id: str | None,
+    conv_ref: str | None,
+    duplicate_builder,
+) -> BridgeEventAck:
+    try:
+        existing = bridge_repo.get_processed_event(idem_key)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        metrics.inc("database_operation_errors_total", operation="read")
+        metrics.inc("bridge_events_failed_total", reason_code=ReplyReasonCode.DATABASE_READ_FAILED.value)
+        logger.error(
+            "Database read failed checking bridge event idempotency",
+            extra={"extra_fields": {"trace_id": trace_id, "device_id": device.id[:8], "stage": BridgeEventStage.DEDUPLICATED.value}},
+        )
+        raise BridgeProcessingError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            trace_id=trace_id,
+            reason_code=ReplyReasonCode.DATABASE_READ_FAILED,
+            processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+            detail="Database read failed while checking event deduplication.",
+        ) from exc
+
+    if existing is not None:
+        return duplicate_builder(existing)
 
     if device.is_paused:
         decision = ReplyDecisionOut(
@@ -478,6 +541,7 @@ def ingest_bridge_event(
                 processing_stage=BridgeEventStage.SKIPPED.value,
                 decision_status=decision.status.value,
                 decision_reason_code=decision.reason_code.value,
+                event_timestamp_utc=event.event_timestamp,
             )
         except SQLAlchemyError as exc:
             db.rollback()
@@ -516,6 +580,7 @@ def ingest_bridge_event(
                 processing_stage=BridgeEventStage.SKIPPED.value,
                 decision_status=decision.status.value,
                 decision_reason_code=decision.reason_code.value,
+                event_timestamp_utc=event.event_timestamp,
             )
         except SQLAlchemyError as exc:
             db.rollback()
@@ -573,6 +638,7 @@ def ingest_bridge_event(
                 processing_stage=BridgeEventStage.SKIPPED.value,
                 decision_status=decision.status.value,
                 decision_reason_code=decision.reason_code.value,
+                event_timestamp_utc=event.event_timestamp,
             )
         except SQLAlchemyError as exc:
             db.rollback()
@@ -705,7 +771,18 @@ def ingest_bridge_event(
         ) from exc
 
     should_queue = decision.status == ReplyDecisionStatus.QUEUED and conv_id and agent_resp.reply
-    stage = BridgeEventStage.REPLY_AVAILABLE.value if should_queue else BridgeEventStage.SKIPPED.value
+    stage = BridgeEventStage.REPLY_QUEUED.value if should_queue else BridgeEventStage.SKIPPED.value
+
+    if (agent_resp.reply or "").strip():
+        assistant_msg = db.get(MessageModel, agent_resp.message_id)
+        if assistant_msg is not None and assistant_msg.role == "assistant":
+            updated_meta = {
+                **(assistant_msg.metadata_json or {}),
+                "delivered_to_channel": bool(should_queue),
+            }
+            if not should_queue:
+                updated_meta["skip_reason"] = decision.reason_code.value
+            assistant_msg.metadata_json = updated_meta
 
     try:
         _, reply_row = bridge_repo.record_event_and_optional_reply(
@@ -719,8 +796,21 @@ def ingest_bridge_event(
             processing_stage=stage,
             decision_status=decision.status.value,
             decision_reason_code=decision.reason_code.value,
+            event_timestamp_utc=event.event_timestamp,
             reply_conversation_identifier=conv_id if should_queue else None,
             reply_text=agent_resp.reply if should_queue else None,
+        )
+    except IntegrityError:
+        db.rollback()
+        winner = bridge_repo.get_processed_event(idem_key)
+        if winner is not None:
+            return duplicate_builder(winner)
+        raise BridgeProcessingError(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            trace_id=trace_id,
+            reason_code=ReplyReasonCode.DATABASE_WRITE_FAILED,
+            processing_stage=BridgeEventStage.RETRYABLE_FAILURE.value,
+            detail="Concurrent write conflict persisting bridge event.",
         )
     except SQLAlchemyError as exc:
         db.rollback()
@@ -801,6 +891,7 @@ def get_pending_replies(
             reply_text=r.reply_text,
             created_at=r.created_at,
             trace_id=r.trace_id,
+            event_id=r.event_id,
             lifecycle_state=r.status,
         )
         for r in rows
@@ -838,7 +929,9 @@ def report_reply_outcome(
 
     trace_id = updated.trace_id or payload.trace_id
     metrics.inc("auto_reply_dispatch_attempts_total", status=updated.status)
-    if updated.status in (ReplyInstructionLifecycle.FAILED.value, ReplyInstructionLifecycle.EXPIRED.value):
+    if updated.status == ReplyInstructionLifecycle.EXPIRED.value:
+        metrics.inc("auto_reply_execution_failures_total", reason_code=ReplyReasonCode.REMOTE_INPUT_EXPIRED.value)
+    elif updated.status == ReplyInstructionLifecycle.FAILED.value:
         metrics.inc("auto_reply_execution_failures_total", reason_code=ReplyReasonCode.REPLY_EXECUTION_FAILED.value)
 
     SessionRepository(db).record_audit(

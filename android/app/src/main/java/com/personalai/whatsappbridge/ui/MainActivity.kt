@@ -23,6 +23,7 @@ import com.personalai.whatsappbridge.diagnostics.BridgeDiagnosticsStore
 import com.personalai.whatsappbridge.network.BridgeApiClient
 import com.personalai.whatsappbridge.security.DeviceCredentialStore
 import com.personalai.whatsappbridge.service.WhatsAppNotificationListenerService
+import com.personalai.whatsappbridge.worker.EventDeliveryWorker
 import java.util.concurrent.Executors
 
 /**
@@ -216,6 +217,7 @@ class MainActivity : AppCompatActivity() {
                     reachable = true,
                     databaseConnected = res.data.optBoolean("database_connected", true)
                 )
+                EventDeliveryWorker.drainPendingIfPaired(applicationContext)
             } else {
                 diagStore.updateBackendHealth(reachable = res.code != 0, databaseConnected = null)
             }

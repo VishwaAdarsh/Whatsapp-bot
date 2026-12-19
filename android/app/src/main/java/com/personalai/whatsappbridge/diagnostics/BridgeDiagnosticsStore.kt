@@ -171,6 +171,21 @@ class BridgeDiagnosticsStore(context: Context) {
         return prefs.getString("reply_handled_$replyId", null)
     }
 
+    fun markEventSubmitted(eventId: String) {
+        synchronized(submittedEventsLock) {
+            val current = prefs.getString(K_SUBMITTED_EVENTS, "").orEmpty()
+            val updated = SubmittedEventRing.append(current, eventId)
+            prefs.edit().putString(K_SUBMITTED_EVENTS, updated).apply()
+        }
+    }
+
+    fun wasEventSubmitted(eventId: String): Boolean {
+        synchronized(submittedEventsLock) {
+            val current = prefs.getString(K_SUBMITTED_EVENTS, "").orEmpty()
+            return SubmittedEventRing.contains(current, eventId)
+        }
+    }
+
     private fun notifyUi() {
         try {
             appContext.sendBroadcast(Intent(BridgeConfig.ACTION_DIAGNOSTICS_CHANGED).setPackage(appContext.packageName))
@@ -196,5 +211,34 @@ class BridgeDiagnosticsStore(context: Context) {
         private const val K_ACTION_STATE = "action_state"
         private const val K_WORKER_STATUS = "worker_status"
         private const val K_LAST_OK_REPLY_AT = "last_ok_reply_at"
+        private const val K_SUBMITTED_EVENTS = "submitted_events_ring"
+        private val submittedEventsLock = Any()
+    }
+}
+
+/**
+ * Pure JVM-testable bounded FIFO buffer of submitted notification event IDs.
+ */
+object SubmittedEventRing {
+    const val MAX_ENTRIES = 64
+
+    fun append(serialized: String, eventId: String, maxSize: Int = MAX_ENTRIES): String {
+        val cleanId = eventId.replace("\n", "").trim()
+        if (cleanId.isEmpty() || maxSize <= 0) return if (maxSize <= 0) "" else serialized
+        val items = serialized
+            .lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != cleanId }
+            .toMutableList()
+        items.add(cleanId)
+        val overflow = (items.size - maxSize).coerceAtLeast(0)
+        val trimmed = if (overflow > 0) items.drop(overflow) else items
+        return trimmed.joinToString("\n")
+    }
+
+    fun contains(serialized: String, eventId: String): Boolean {
+        val cleanId = eventId.replace("\n", "").trim()
+        if (cleanId.isEmpty()) return false
+        return serialized.lineSequence().any { it.trim() == cleanId }
     }
 }

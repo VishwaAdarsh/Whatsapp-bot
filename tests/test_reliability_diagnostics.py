@@ -14,7 +14,7 @@ from sqlalchemy.exc import OperationalError
 from app.api.deps import get_llm_provider
 from app.config import Settings
 from app.db.bridge_repository import BridgeRepository
-from app.db.models import AuditLogModel, ProcessedEventModel, ReplyInstructionModel
+from app.db.models import AuditLogModel, MessageModel, ProcessedEventModel, ReplyInstructionModel
 from app.db.session import create_db_engine, create_session_factory
 from app.llm.base import LLMErrorCategory, LLMMessage, LLMProvider, LLMProviderError, LLMResult, ToolDefinition
 from app.llm.sarvam_provider import SarvamAIProvider
@@ -188,19 +188,23 @@ def test_every_reply_decision_gate_returns_exact_reason_code_and_trace_id(db_url
         )
         assert r_otp.json()["reply_decision"]["reason_code"] == ReplyReasonCode.SENSITIVE_POLICY_BLOCKED.value
 
-        # Recent 5s burst suppression & 60s echo suppression on +919876543210
+        # Distinct legitimate messages within 5s MUST BOTH queue replies independently (no conversation-wide cooldown)
         r_ok1 = tc.post(
             "/api/v1/bridge/events",
             headers=dev_headers,
-            json=_event_payload(dev_id, "evt-burst-1", message_text="Hi"),
+            json=_event_payload(dev_id, "evt-burst-1", message_text="Hii"),
         )
         assert r_ok1.json()["reply_decision"]["reason_code"] == ReplyReasonCode.REPLY_QUEUED.value
-        r_burst = tc.post(
+        assert r_ok1.json()["pending_reply_id"] is not None
+
+        r_ok2 = tc.post(
             "/api/v1/bridge/events",
             headers=dev_headers,
-            json=_event_payload(dev_id, "evt-burst-2", message_text="Followup fast"),
+            json=_event_payload(dev_id, "evt-burst-2", message_text="How are you?"),
         )
-        assert r_burst.json()["reply_decision"]["reason_code"] == ReplyReasonCode.RECENT_REPLY_DUPLICATE.value
+        assert r_ok2.json()["reply_decision"]["reason_code"] == ReplyReasonCode.REPLY_QUEUED.value
+        assert r_ok2.json()["pending_reply_id"] is not None
+        assert r_ok2.json()["pending_reply_id"] != r_ok1.json()["pending_reply_id"]
 
         # Echo suppression (notification matching last sent reply text) - test on distinct thread after aging 5s window
         r_echo_seed = tc.post(
@@ -576,3 +580,522 @@ def test_live_sarvam_latency_and_timeout_resilience() -> None:
     assert exc_info.value.error_category == LLMErrorCategory.TIMEOUT
     assert exc_info.value.retryable is True
     assert exc_info.value.status_code == 504
+
+
+def test_concurrent_identical_event_race_and_integrity_recovery(db_url: str) -> None:
+    """Verify duplicate concurrent events create only one logical reply and IntegrityError recovers cleanly."""
+    from concurrent.futures import ThreadPoolExecutor
+    from sqlalchemy.exc import IntegrityError
+    from app.db.models import MessageModel
+
+    app = create_app(
+        settings_override=Settings(
+            app_env="test",
+            agent_api_token=TEST_API_TOKEN,
+            database_url=db_url,
+            enable_bridge_auto_reply=True,
+        )
+    )
+    stub = RecordingStubLLMProvider(
+        [
+            LLMResult(content="First single response!"),
+            LLMResult(content="Winner response from IntegrityError path!"),
+        ]
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: stub
+
+    with TestClient(app) as tc:
+        dev_id, dev_token = _pair_test_device(tc)
+        dev_headers = {"X-Device-Id": dev_id, "Authorization": f"Bearer {dev_token}"}
+
+        # 1. Parallel submissions of the same event_id serialize cleanly via per-event lock
+        payload = _event_payload(dev_id, "evt-race-same", message_text="Hello race")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(lambda: tc.post("/api/v1/bridge/events", headers=dev_headers, json=payload).json())
+            f2 = pool.submit(lambda: tc.post("/api/v1/bridge/events", headers=dev_headers, json=payload).json())
+            res1, res2 = f1.result(), f2.result()
+
+        statuses = sorted([res1["status"], res2["status"]])
+        assert statuses == ["duplicate", "processed"]
+        assert res1["pending_reply_id"] is not None
+        assert res1["pending_reply_id"] == res2["pending_reply_id"]
+
+        engine = create_db_engine(db_url)
+        with create_session_factory(engine)() as db:
+            replies = db.scalars(
+                select(ReplyInstructionModel).where(ReplyInstructionModel.event_id == "evt-race-same")
+            ).all()
+            msgs = db.scalars(
+                select(MessageModel).where(MessageModel.content == "Hello race")
+            ).all()
+            assert len(replies) == 1
+            assert len(msgs) == 1
+
+            # 2. Cross-worker IntegrityError fallback returns winner's reply instead of 503
+            BridgeRepository(db).record_event_and_optional_reply(
+                idempotency_key=f"{dev_id}:evt-cross-worker",
+                device_id=dev_id,
+                event_id="evt-cross-worker",
+                event_type="notification_posted",
+                status="processed",
+                session_id=replies[0].session_id,
+                trace_id="tr-winner-1",
+                processing_stage="REPLY_QUEUED",
+                decision_status="queued",
+                decision_reason_code="REPLY_QUEUED",
+                reply_conversation_identifier="+919876543210",
+                reply_text="Winner reply already committed!",
+            )
+        engine.dispose()
+
+        # Simulate pre-check missing row (race window) followed by DB UniqueViolation on insert
+        real_get = BridgeRepository.get_processed_event
+        calls = {"n": 0}
+
+        def _racy_get(self, idem_key):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return None  # Pretend concurrent worker committed right after this read
+            return real_get(self, idem_key)
+
+        with patch.object(BridgeRepository, "get_processed_event", _racy_get):
+            with patch.object(
+                BridgeRepository,
+                "record_event_and_optional_reply",
+                side_effect=IntegrityError("INSERT", {}, Exception("UNIQUE constraint failed")),
+            ):
+                r_int = tc.post(
+                    "/api/v1/bridge/events",
+                    headers=dev_headers,
+                    json=_event_payload(dev_id, "evt-cross-worker", message_text="Race message"),
+                )
+        assert r_int.status_code == 200
+        assert r_int.json()["status"] == "duplicate"
+        assert r_int.json()["pending_reply_text"] == "Winner reply already committed!"
+        assert r_int.json()["trace_id"] == "tr-winner-1"
+
+
+def test_intent_classifier_section11_inputs_and_malformed_fallback() -> None:
+    """Verify IntentClassifier classifies Section 11 inputs cleanly and handles malformed JSON safely."""
+    from app.intelligence.classifier import IntentClassifier
+    from app.schemas.intelligence import IntentCategory
+
+    # 1. Deterministic fast heuristic checks (used on live WhatsApp notifications & parse recovery)
+    h_hello = IntentClassifier.classify_fast_heuristic("Hello", recent_context=[])
+    h_hii = IntentClassifier.classify_fast_heuristic("Hii", recent_context=[])
+    h_forage = IntentClassifier.classify_fast_heuristic("Do you know about Forage?", recent_context=[])
+    h_tell_ctx = IntentClassifier.classify_fast_heuristic(
+        "Tell me",
+        recent_context=["user: Do you know about Forage?", "assistant: Yes, Forage is a job simulation platform."],
+    )
+    h_yes_ctx = IntentClassifier.classify_fast_heuristic(
+        "Yes",
+        recent_context=["assistant: Want details about Forage?"],
+    )
+    h_python = IntentClassifier.classify_fast_heuristic("What is Python?", recent_context=[])
+
+    assert h_hello.intent == IntentCategory.GREETING
+    assert h_hii.intent == IntentCategory.GREETING
+    assert h_forage.intent == IntentCategory.GENERAL_QUESTION
+    assert h_forage.requires_clarification is False
+    assert h_tell_ctx.intent == IntentCategory.FOLLOW_UP and h_tell_ctx.requires_clarification is False
+    assert h_yes_ctx.intent == IntentCategory.FOLLOW_UP and h_yes_ctx.requires_clarification is False
+    assert h_python.intent == IntentCategory.GENERAL_QUESTION
+
+    # 2. Full LLM JSON classification + malformed JSON fallback
+    stub = RecordingStubLLMProvider(
+        [
+            LLMResult(content='{"intent":"GREETING","confidence":0.95,"requires_clarification":false}'),
+            LLMResult(content='{"intent":"GENERAL_QUESTION","confidence":0.92,"extracted_action":"Forage","requires_clarification":false}'),
+            LLMResult(content="corrupted non-json output"),  # "Tell me" with context should still recover cleanly
+        ]
+    )
+    cls = IntentClassifier(stub, confidence_threshold=0.65)
+    c1 = cls.classify("Hello")
+    c2 = cls.classify("Do you know about Forage?")
+    c3 = cls.classify("Tell me", recent_context=["user: Do you know about Forage?"])
+
+    assert c1.intent == IntentCategory.GREETING
+    assert c2.intent == IntentCategory.GENERAL_QUESTION
+    assert c2.extracted_action == "Forage"
+    assert c3.intent == IntentCategory.FOLLOW_UP
+    assert c3.requires_clarification is False
+
+
+def test_forage_conversation_prompt_structure_and_contact_isolation(db_url: str) -> None:
+    """Verify Turn 2+ avoids repeating SYBMS menus, isolates contacts, and keeps Forage context intact."""
+    app = create_app(
+        settings_override=Settings(
+            app_env="test",
+            agent_api_token=TEST_API_TOKEN,
+            database_url=db_url,
+            enable_bridge_auto_reply=True,
+        )
+    )
+    stub = RecordingStubLLMProvider(
+        [
+            LLMResult(content="Yes! Forage is a platform offering free virtual job simulations from top companies."),
+            LLMResult(content="Sure — Forage lets you complete short real-world tasks to build skills and certificates."),
+            LLMResult(content="Hii! How can I help you today?"),
+        ]
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: stub
+
+    with TestClient(app) as tc:
+        admin_headers = {"Authorization": f"Bearer {TEST_API_TOKEN}"}
+        # Seed owner's full SYBMS welcome intro and situation rule
+        assert tc.post(
+            "/api/v1/admin/welcome-intro",
+            headers=admin_headers,
+            json={
+                "intro_text": (
+                    "Hey there! I'm Kaju!\n"
+                    "I'm Simran's personal WhatsApp assistant.\n"
+                    "Currently, I can assist you with these six subjects:\n"
+                    "1. Personality Development\n"
+                    "2. Logistics & Supply Chain Management\n"
+                    "6. Organizational Behaviour\n"
+                    "So, tell me! Which subject do you have a query about?"
+                )
+            },
+        ).status_code == 200
+        assert tc.post(
+            "/api/v1/admin/situation",
+            headers=admin_headers,
+            json={
+                "situation": (
+                    "SUBJECT SELECTION RULE: Display all six SYBMS Semester 4 subjects. "
+                    "Do not force the student to select a subject if they have a different question."
+                )
+            },
+        ).status_code == 200
+
+        dev_id, dev_token = _pair_test_device(tc)
+        dev_headers = {"X-Device-Id": dev_id, "Authorization": f"Bearer {dev_token}"}
+
+        # Turn 1 Contact A ("Hello") -> deterministic welcome intro
+        t1 = tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json=_event_payload(
+                dev_id, "f-1", conversation_identifier="ContactA", sender_display_name="ContactA", message_text="Hello"
+            ),
+        )
+        assert "Hey there! I'm Kaju!" in t1.json()["pending_reply_text"]
+
+        # Turn 2 Contact A ("Do you know about Forage?") -> must NOT re-inject full 6-subject menu
+        t2 = tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json=_event_payload(
+                dev_id, "f-2", conversation_identifier="ContactA", sender_display_name="ContactA", message_text="Do you know about Forage?"
+            ),
+        )
+        assert t2.status_code == 200
+        sys_prompt_t2 = stub.recorded_messages[0][0].content or ""
+        assert "SUBSEQUENT MESSAGE RULE" in sys_prompt_t2
+        assert "6. Organizational Behaviour" not in sys_prompt_t2
+        assert "DIRECT QUESTION ANSWERING" in sys_prompt_t2
+        assert "NO UNRELATED ACADEMIC FALLBACK" in sys_prompt_t2
+
+        # Turn 3 Contact A ("Tell me") within 5s -> chronological Forage history included, not blocked
+        t3 = tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json=_event_payload(
+                dev_id, "f-3", conversation_identifier="ContactA", sender_display_name="ContactA", message_text="Tell me"
+            ),
+        )
+        assert t3.status_code == 200
+        assert t3.json()["reply_decision"]["reason_code"] == ReplyReasonCode.REPLY_QUEUED.value
+        prompt_t3 = "\n".join(m.content or "" for m in stub.recorded_messages[1])
+        assert "Do you know about Forage?" in prompt_t3
+        assert "virtual job simulations" in prompt_t3
+
+        # Separate Contact B ("Hii") -> completely isolated session, must NOT see Forage from Contact A
+        tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json=_event_payload(
+                dev_id, "fb-1", conversation_identifier="ContactB", sender_display_name="ContactB", message_text="Hii"
+            ),
+        )
+        tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json=_event_payload(
+                dev_id, "fb-2", conversation_identifier="ContactB", sender_display_name="ContactB", message_text="How are you?"
+            ),
+        )
+        prompt_b = "\n".join(m.content or "" for m in stub.recorded_messages[2])
+        assert "Forage" not in prompt_b
+        assert "ContactA" not in prompt_b
+
+
+@pytest.mark.skipif(
+    not Settings().sarvam_api_key.get_secret_value().strip(),
+    reason="Live Sarvam test requires SARVAM_API_KEY.",
+)
+def test_live_sarvam_forage_conversation_and_classifier(db_url: str) -> None:
+    """Verify live Sarvam-105B passes Section 11 classification and the Forage multi-turn regression."""
+    from app.agent.orchestrator import AgentOrchestrator
+    from app.db.intelligence_repository import IntelligenceRepository
+    from app.db.repository import SessionRepository
+    from app.intelligence.classifier import IntentClassifier
+    from app.intelligence.contact_resolver import ContactResolver
+    from app.intelligence.memory_service import MemoryService
+    from app.schemas.agent import NormalizedInput
+    from app.schemas.intelligence import IntentCategory
+    from app.tools.datetime_tool import build_default_tool_registry
+
+    api_key = Settings().sarvam_api_key.get_secret_value()
+    llm = SarvamAIProvider(api_key=api_key, timeout_seconds=30.0, max_retries=1)
+    cls = IntentClassifier(llm, confidence_threshold=0.65)
+
+    # 1. Section 11 classifier checks against live Sarvam
+    assert cls.classify("Hello", is_untrusted_external=True).intent == IntentCategory.GREETING
+    assert cls.classify("Hii", is_untrusted_external=True).intent == IntentCategory.GREETING
+    c_forage = cls.classify("Do you know about Forage?", is_untrusted_external=True)
+    assert c_forage.intent in (IntentCategory.GENERAL_QUESTION, IntentCategory.INFORMATION_REQUEST)
+    assert c_forage.requires_clarification is False
+
+    c_python = cls.classify("What is Python?", is_untrusted_external=True)
+    assert c_python.intent in (IntentCategory.GENERAL_QUESTION, IntentCategory.INFORMATION_REQUEST)
+
+    c_tell = cls.classify(
+        "Tell me",
+        recent_context=["user: Do you know about Forage?", "assistant: Yes, Forage offers virtual job simulations."],
+        is_untrusted_external=True,
+    )
+    assert c_tell.intent in (IntentCategory.FOLLOW_UP, IntentCategory.INFORMATION_REQUEST)
+    assert c_tell.requires_clarification is False
+
+    c_yes = cls.classify(
+        "Yes",
+        recent_context=["assistant: Would you like me to explain how Forage works?"],
+        is_untrusted_external=True,
+    )
+    assert c_yes.intent in (IntentCategory.FOLLOW_UP, IntentCategory.REPLY_REQUEST)
+    assert c_yes.requires_clarification is False
+
+    # 2. Live multi-turn Forage regression even with owner SYBMS intro & situation rule seeded
+    engine = create_db_engine(db_url)
+    with create_session_factory(engine)() as db:
+        intel = IntelligenceRepository(db)
+        intel.upsert_memory(
+            user_id="owner",
+            category="USER_PREFERENCE",
+            content=(
+                "FIRST_MESSAGE_INTRO:\nHey there! I'm Kaju!\n"
+                "I'm Simran's personal WhatsApp assistant.\n"
+                "I'm specially designed to assist SYBMS Semester 4 students.\n"
+                "Currently, I can assist you with these six subjects:\n"
+                "1. Personality Development\n2. Logistics & Supply Chain Management\n3. Hindi\n"
+                "4. Artificial Intelligence\n5. Money Laundering (Law)\n6. Organizational Behaviour\n"
+                "So, tell me! Which subject do you have a query about?"
+            ),
+            source_type="user_stated",
+            confidence=1.0,
+        )
+        intel.upsert_memory(
+            user_id="owner",
+            category="USER_PREFERENCE",
+            content=(
+                "CURRENT_SITUATION: SUBJECT SELECTION RULE\n"
+                "Display all six SYBMS Semester 4 subjects. "
+                "Do not force the student to select a subject if they have a different question."
+            ),
+            source_type="user_stated",
+            confidence=1.0,
+        )
+
+        orch = AgentOrchestrator(
+            repository=SessionRepository(db),
+            llm_provider=llm,
+            tool_registry=build_default_tool_registry(),
+            classifier=cls,
+            contact_resolver=ContactResolver(db),
+            memory_service=MemoryService(intel),
+            intel_repository=intel,
+        )
+
+        r1 = orch.handle_turn(
+            NormalizedInput(
+                channel="whatsapp_android",
+                external_user_id="ForageTestUser",
+                message="Hello",
+                metadata={"event_type": "notification_posted"},
+            )
+        )
+        assert "Kaju" in r1.reply
+
+        r2 = orch.handle_turn(
+            NormalizedInput(
+                session_id=r1.session_id,
+                channel="whatsapp_android",
+                external_user_id="ForageTestUser",
+                message="Do you know about Forage?",
+                metadata={"event_type": "notification_posted"},
+            )
+        )
+        r2_lower = r2.reply.lower()
+        assert "forage" in r2_lower
+        assert "link mil gaya" not in r2_lower
+        assert "external links" not in r2_lower
+        assert "organizational behaviour" not in r2_lower
+
+        r3 = orch.handle_turn(
+            NormalizedInput(
+                session_id=r1.session_id,
+                channel="whatsapp_android",
+                external_user_id="ForageTestUser",
+                message="Tell me",
+                metadata={"event_type": "notification_posted"},
+            )
+        )
+        r3_lower = r3.reply.lower()
+        assert any(k in r3_lower for k in ("forage", "simulation", "virtual", "company", "experience", "internship"))
+        assert "link mil gaya" not in r3_lower
+        assert "organizational behaviour" not in r3_lower
+    engine.dispose()
+
+
+def test_call_ringing_notifications_ignored_without_calling_llm(db_url: str) -> None:
+    metrics.reset()
+    llm = RecordingStubLLMProvider([LLMResult(content="Should never be called")])
+    app = create_app(
+        settings_override=Settings(
+            app_env="test",
+            agent_api_token=TEST_API_TOKEN,
+            database_url=db_url,
+            enable_bridge_auto_reply=True,
+        )
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: llm
+    with TestClient(app) as tc:
+        dev_id, dev_token = _pair_test_device(tc)
+        dev_headers = {"X-Device-Id": dev_id, "Authorization": f"Bearer {dev_token}"}
+        for idx, text in enumerate(["Calling…", "Calling...", "Ringing…", "Ringing...", "WhatsApp voice call"]):
+            res = tc.post(
+                "/api/v1/bridge/events",
+                headers=dev_headers,
+                json=_event_payload(dev_id, f"evt-call-{idx}", message_text=text, conversation_identifier="Vansh"),
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["status"] == "ignored_non_text"
+            assert body["reply_decision"]["reason_code"] == ReplyReasonCode.NON_TEXT_EVENT.value
+            assert body["pending_reply_id"] is None
+    assert llm.recorded_messages == []
+
+
+def test_unsent_skipped_replies_excluded_from_external_follow_up_context(db_url: str) -> None:
+    metrics.reset()
+    llm = RecordingStubLLMProvider(
+        [
+            LLMResult(content="Ghost draft reply never sent to WhatsApp"),
+            LLMResult(content="Hello! Let me help you with that question."),
+        ]
+    )
+    app = create_app(
+        settings_override=Settings(
+            app_env="test",
+            agent_api_token=TEST_API_TOKEN,
+            database_url=db_url,
+            enable_bridge_auto_reply=True,
+        )
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: llm
+    with TestClient(app) as tc:
+        dev_id, dev_token = _pair_test_device(tc)
+        dev_headers = {"X-Device-Id": dev_id, "Authorization": f"Bearer {dev_token}"}
+
+        # Turn 1 has no ReplyAction -> SKIPPED (NO_REPLY_ACTION); assistant draft must be tagged delivered_to_channel=False
+        r1 = tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json=_event_payload(
+                dev_id,
+                "evt-skip-hist-1",
+                conversation_identifier="Reserve",
+                sender_display_name="Reserve",
+                message_text="Hello",
+                available_reply_actions=[],
+            ),
+        )
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert b1["reply_decision"]["status"] == "skipped"
+        assert b1["reply_decision"]["reason_code"] == ReplyReasonCode.NO_REPLY_ACTION.value
+        assert b1["pending_reply_id"] is None
+
+        # Turn 2 has a valid ReplyAction -> must NOT see Turn 1's unsent ghost draft or treat it as already answered
+        r2 = tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json=_event_payload(
+                dev_id,
+                "evt-skip-hist-2",
+                conversation_identifier="Reserve",
+                sender_display_name="Reserve",
+                message_text="Tell me about this",
+            ),
+        )
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert b2["reply_decision"]["status"] == "queued"
+        assert b2["pending_reply_id"] is not None
+
+    assert len(llm.recorded_messages) == 2
+    turn2_prompt_msgs = llm.recorded_messages[1]
+    assert not any("Ghost draft reply" in (m.content or "") for m in turn2_prompt_msgs)
+    assert "FIRST MESSAGE RULE" in (turn2_prompt_msgs[0].content or "")
+
+    engine = create_db_engine(db_url)
+    with create_session_factory(engine)() as db:
+        rows = list(db.scalars(select(MessageModel).order_by(MessageModel.created_at)).all())
+        assistant_rows = [m for m in rows if m.role == "assistant"]
+        assert len(assistant_rows) == 2
+        assert assistant_rows[0].metadata_json["delivered_to_channel"] is False
+        assert assistant_rows[0].metadata_json["skip_reason"] == ReplyReasonCode.NO_REPLY_ACTION.value
+        assert assistant_rows[1].metadata_json["delivered_to_channel"] is True
+    engine.dispose()
+
+
+def test_diagnostics_exposes_event_timestamp_and_delivery_lag_seconds(db_url: str) -> None:
+    metrics.reset()
+    llm = RecordingStubLLMProvider([LLMResult(content="Got it!")])
+    app = create_app(
+        settings_override=Settings(
+            app_env="test",
+            agent_api_token=TEST_API_TOKEN,
+            database_url=db_url,
+            enable_bridge_auto_reply=True,
+        )
+    )
+    app.dependency_overrides[get_llm_provider] = lambda: llm
+    past_ts = (datetime.now(timezone.utc) - timedelta(seconds=42)).isoformat()
+    with TestClient(app) as tc:
+        dev_id, dev_token = _pair_test_device(tc)
+        dev_headers = {"X-Device-Id": dev_id, "Authorization": f"Bearer {dev_token}"}
+        res = tc.post(
+            "/api/v1/bridge/events",
+            headers=dev_headers,
+            json=_event_payload(
+                dev_id,
+                "evt-lag-1",
+                trace_id="tr-lag-check",
+                event_timestamp=past_ts,
+                message_text="Checking lag",
+            ),
+        )
+        assert res.status_code == 200
+
+        diag = tc.get("/api/v1/diagnostics", headers={"Authorization": f"Bearer {TEST_API_TOKEN}"})
+        assert diag.status_code == 200
+        entries = diag.json()["recent_event_decisions"]
+        match = next((e for e in entries if e["trace_id"] == "tr-lag-check"), None)
+        assert match is not None
+        assert match["event_timestamp_utc"] is not None
+        assert isinstance(match["delivery_lag_seconds"], (int, float))
+        assert match["delivery_lag_seconds"] >= 35.0

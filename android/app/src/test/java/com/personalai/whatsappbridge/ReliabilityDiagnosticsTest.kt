@@ -2,11 +2,13 @@ package com.personalai.whatsappbridge
 
 import com.personalai.whatsappbridge.diagnostics.BridgeDiagnosticsFormatter
 import com.personalai.whatsappbridge.diagnostics.DiagnosticsSnapshot
+import com.personalai.whatsappbridge.diagnostics.SubmittedEventRing
 import com.personalai.whatsappbridge.model.ReplyActionMetadata
 import com.personalai.whatsappbridge.network.ApiResult
 import com.personalai.whatsappbridge.parser.RawNotificationSnapshot
 import com.personalai.whatsappbridge.parser.WhatsAppNotificationParser
 import com.personalai.whatsappbridge.reply.LastSentReply
+import com.personalai.whatsappbridge.reply.ReplyActionTargetRegistry
 import com.personalai.whatsappbridge.reply.ReplyCacheLogic
 import com.personalai.whatsappbridge.worker.DeliveryOutcome
 import com.personalai.whatsappbridge.worker.EventDeliveryEvaluator
@@ -87,12 +89,69 @@ class ReliabilityDiagnosticsTest {
     }
 
     @Test
-    fun `echo and burst suppression works within configured windows`() {
+    fun `echo suppression blocks exact echoes and blank transient updates without dropping rapid distinct messages`() {
         val sent = LastSentReply("Hi, I am Kaju!", sentAtMs = 10_000L)
-        assertTrue(ReplyCacheLogic.shouldSuppressEcho(sent, "Random text", nowMs = 12_000L)) // 3s burst
-        assertTrue(ReplyCacheLogic.shouldSuppressEcho(sent, "Hi, I am Kaju!", nowMs = 25_000L)) // 60s echo
+        // Distinct user follow-up within 1.5s MUST NOT be suppressed
+        assertFalse(ReplyCacheLogic.shouldSuppressEcho(sent, "How are you?", nowMs = 11_500L))
+        // Empty transient update within 3s burst IS suppressed
+        assertTrue(ReplyCacheLogic.shouldSuppressEcho(sent, "", nowMs = 12_000L))
+        // Exact self-echo within 60s IS suppressed
+        assertTrue(ReplyCacheLogic.shouldSuppressEcho(sent, "Hi, I am Kaju!", nowMs = 12_000L))
+        assertTrue(ReplyCacheLogic.shouldSuppressEcho(sent, "Hi, I am Kaju!", nowMs = 25_000L))
         assertFalse(ReplyCacheLogic.shouldSuppressEcho(sent, "Another question", nowMs = 25_000L))
         assertFalse(ReplyCacheLogic.shouldSuppressEcho(sent, "Hi, I am Kaju!", nowMs = 75_000L)) // past 60s
+    }
+
+    @Test
+    fun `event-correlated target registry prevents replacement race and falls back to freshest valid action`() {
+        val registry = ReplyActionTargetRegistry<String>(ttlMs = 900_000L)
+        // Multiple rapid notifications in same conversation preserve distinct event targets
+        registry.cacheTarget(
+            eventId = "evt-1",
+            conversationIdentifier = "Adarsh",
+            notificationKey = "0|wa|adarsh",
+            postTimeMs = 1_000L,
+            payload = "intent_1",
+            nowMs = 1_000L
+        )
+        registry.cacheTarget(
+            eventId = "evt-2",
+            conversationIdentifier = "Adarsh",
+            notificationKey = "0|wa|adarsh",
+            postTimeMs = 2_000L,
+            payload = "intent_2",
+            nowMs = 2_000L
+        )
+        // Separate conversation remains isolated
+        registry.cacheTarget(
+            eventId = "evt-other",
+            conversationIdentifier = "Karan",
+            notificationKey = "0|wa|karan",
+            postTimeMs = 2_500L,
+            payload = "intent_karan",
+            nowMs = 2_500L
+        )
+
+        // Dispatching evt-1 selects intent_1 first, keeping intent_2 as freshest valid fallback
+        val (forEvt1, state1) = registry.selectCandidates("Adarsh", eventId = "evt-1", nowMs = 3_000L)
+        assertEquals("AVAILABLE", state1)
+        assertEquals(listOf("intent_1", "intent_2"), forEvt1.map { it.payload })
+
+        // Delayed removal of postTime=1_000L must only remove intent_1, leaving freshest intent_2 usable!
+        registry.removeByNotificationKey("0|wa|adarsh", postTimeMs = 1_000L)
+        val (fallbackForEvt1, stateFallback) = registry.selectCandidates("Adarsh", eventId = "evt-1", nowMs = 3_500L)
+        assertEquals("AVAILABLE", stateFallback)
+        assertEquals(listOf("intent_2"), fallbackForEvt1.map { it.payload })
+
+        // Different conversation unaffected
+        val (forKaran, stateKaran) = registry.selectCandidates("Karan", eventId = "evt-other", nowMs = 3_500L)
+        assertEquals("AVAILABLE", stateKaran)
+        assertEquals(listOf("intent_karan"), forKaran.map { it.payload })
+
+        // Past TTL reports EXPIRED cleanly
+        val (expiredCandidates, expiredState) = registry.selectCandidates("Adarsh", eventId = "evt-2", nowMs = 950_000L)
+        assertTrue(expiredCandidates.isEmpty())
+        assertEquals("EXPIRED", expiredState)
     }
 
     @Test
@@ -175,5 +234,27 @@ class ReliabilityDiagnosticsTest {
         assertTrue(formatted.contains("Trace: tr-123456"))
         assertTrue(formatted.contains("Reply action: AVAILABLE"))
         assertTrue(formatted.contains("IST"))
+    }
+
+    @Test
+    fun `bounded event ring evicts oldest after 64 entries and expires stale pending replies after 15m`() {
+        var ring = ""
+        for (i in 1..65) {
+            ring = SubmittedEventRing.append(ring, "evt-$i")
+        }
+        assertFalse(SubmittedEventRing.contains(ring, "evt-1"))
+        assertTrue(SubmittedEventRing.contains(ring, "evt-2"))
+        assertTrue(SubmittedEventRing.contains(ring, "evt-65"))
+
+        val beforeCount = ring.lineSequence().filter { it.isNotBlank() }.count()
+        assertEquals(SubmittedEventRing.MAX_ENTRIES, beforeCount)
+        ring = SubmittedEventRing.append(ring, "evt-65")
+        assertEquals(beforeCount, ring.lineSequence().filter { it.isNotBlank() }.count())
+
+        val nowMs = java.time.OffsetDateTime.parse("2026-12-19T12:30:00Z").toInstant().toEpochMilli()
+        assertTrue(EventDeliveryEvaluator.isPendingReplyStale("2026-12-19T12:10:00Z", nowMs = nowMs))
+        assertTrue(EventDeliveryEvaluator.isPendingReplyStale("2026-12-19T12:10:00", nowMs = nowMs))
+        assertFalse(EventDeliveryEvaluator.isPendingReplyStale("2026-12-19T12:25:00+00:00", nowMs = nowMs))
+        assertFalse(EventDeliveryEvaluator.isPendingReplyStale("not-a-timestamp", nowMs = nowMs))
     }
 }

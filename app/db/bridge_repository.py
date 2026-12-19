@@ -210,6 +210,7 @@ class BridgeRepository:
         processing_stage: str | None = None,
         decision_status: str | None = None,
         decision_reason_code: str | None = None,
+        event_timestamp_utc: datetime | None = None,
     ) -> ProcessedEventModel:
         entry = ProcessedEventModel(
             idempotency_key=idempotency_key,
@@ -221,6 +222,7 @@ class BridgeRepository:
             processing_stage=processing_stage,
             decision_status=decision_status,
             decision_reason_code=decision_reason_code,
+            event_timestamp_utc=_ensure_utc(event_timestamp_utc) if event_timestamp_utc is not None else None,
             updated_at=_utcnow(),
         )
         self._db.add(entry)
@@ -241,6 +243,7 @@ class BridgeRepository:
         processing_stage: str,
         decision_status: str,
         decision_reason_code: str,
+        event_timestamp_utc: datetime | None = None,
         reply_conversation_identifier: str | None = None,
         reply_text: str | None = None,
     ) -> tuple[ProcessedEventModel, ReplyInstructionModel | None]:
@@ -256,6 +259,7 @@ class BridgeRepository:
             processing_stage=processing_stage,
             decision_status=decision_status,
             decision_reason_code=decision_reason_code,
+            event_timestamp_utc=_ensure_utc(event_timestamp_utc) if event_timestamp_utc is not None else None,
             updated_at=now,
         )
         self._db.add(evt_entry)

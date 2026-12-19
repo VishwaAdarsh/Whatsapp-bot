@@ -24,7 +24,8 @@ data class RawNotificationSnapshot(
     val latestSenderName: String?,
     val latestMessageText: String?,
     val replyActions: List<ReplyActionMetadata>,
-    val latestMessageTimeMs: Long? = null
+    val latestMessageTimeMs: Long? = null,
+    val isOngoingProgress: Boolean = false
 )
 
 object WhatsAppNotificationParser {
@@ -39,7 +40,7 @@ object WhatsAppNotificationParser {
 
     fun parseSnapshot(snapshot: RawNotificationSnapshot, deviceId: String): NormalizedBridgeEvent? {
         if (!isEligiblePackage(snapshot.packageName)) return null
-        if (snapshot.isGroupSummary) return null
+        if (snapshot.isGroupSummary || snapshot.isOngoingProgress) return null
 
         val rawText = snapshot.latestMessageText ?: snapshot.text
         val trimmedText = rawText?.trim()
@@ -54,8 +55,13 @@ object WhatsAppNotificationParser {
         ) {
             return null
         }
-        // Ignore WhatsApp system alerts, deleted messages, calls, and emoji reactions
-        if (trimmedText != null && isIgnoredSystemOrReactionNotification(trimmedText)) {
+        // Ignore WhatsApp UI progress / system alerts, deleted messages, calls, and emoji reactions
+        val titleTrimmed = snapshot.title?.trim()
+        val convTitleTrimmed = snapshot.conversationTitle?.trim()
+        if ((trimmedText != null && isIgnoredSystemOrReactionNotification(trimmedText)) ||
+            (titleTrimmed != null && isIgnoredUiOrProgressTitle(titleTrimmed)) ||
+            (convTitleTrimmed != null && isIgnoredUiOrProgressTitle(convTitleTrimmed))
+        ) {
             return null
         }
         val conversationId = snapshot.conversationTitle?.trim()?.takeIf { it.isNotEmpty() }
@@ -100,6 +106,9 @@ object WhatsAppNotificationParser {
         val notification = sbn.notification
         val extras = notification.extras ?: Bundle()
         val isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0
+        val isOngoingProgress =
+            ((notification.flags and Notification.FLAG_ONGOING_EVENT) != 0) ||
+                notification.category == Notification.CATEGORY_PROGRESS
 
         val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
         val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
@@ -136,7 +145,8 @@ object WhatsAppNotificationParser {
             latestSenderName = latestSender,
             latestMessageText = latestMsg,
             replyActions = replyActions,
-            latestMessageTimeMs = latestTimeMs
+            latestMessageTimeMs = latestTimeMs,
+            isOngoingProgress = isOngoingProgress
         )
     }
 
@@ -166,6 +176,14 @@ object WhatsAppNotificationParser {
         if (lower in setOf(
                 "checking for new messages",
                 "checking for new calls",
+                "calling…",
+                "calling...",
+                "ringing…",
+                "ringing...",
+                "connecting…",
+                "connecting...",
+                "whatsapp voice call",
+                "whatsapp video call",
                 "ongoing voice call",
                 "ongoing video call",
                 "incoming voice call",
@@ -182,6 +200,15 @@ object WhatsAppNotificationParser {
             return true
         }
         return lower.startsWith("reacted ") && lower.contains(" to ")
+    }
+
+    internal fun isIgnoredUiOrProgressTitle(title: String): Boolean {
+        val lower = title.trim().lowercase()
+        return lower.startsWith("deleting selected chat") ||
+            lower.startsWith("deleting message") ||
+            lower.startsWith("backing up message") ||
+            lower.startsWith("restoring message") ||
+            lower == "whatsapp backup"
     }
 
     internal fun isGenericRedactedPlaceholder(text: String): Boolean {
